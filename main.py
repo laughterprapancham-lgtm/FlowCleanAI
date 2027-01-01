@@ -1,5 +1,6 @@
 from pathlib import Path
 from io import BytesIO
+import os
 import threading
 import numpy as np
 import cv2
@@ -157,6 +158,9 @@ class SmartInpainting(App):
     mask = None
     path = None
     video_path = None
+    video_name = None
+    video_importing = False
+    video_request_code = 49281
     processing = False
     strokes = []
     current = []
@@ -284,24 +288,200 @@ class SmartInpainting(App):
 
     # --- VIDEO SELECTION & AUTO CLEAN ---
     def pick_video(self):
-        filechooser.open_file(
-            on_selection=self.video_selected,
-            filters=[("Videos", "*.mp4", "*.mov", "*.mkv", "*.avi", "*.webm")],
-        )
+        """Use Android's Storage Access Framework on Android devices."""
+        if platform == "android":
+            try:
+                from android import activity
+                from jnius import autoclass
+
+                Intent = autoclass("android.content.Intent")
+                PythonActivity = autoclass("org.kivy.android.PythonActivity")
+
+                self.video_request_code = 49281
+                activity.bind(on_activity_result=self._on_video_result)
+
+                intent = Intent()
+                intent.setAction(Intent.ACTION_OPEN_DOCUMENT)
+                intent.addCategory(Intent.CATEGORY_OPENABLE)
+                intent.setType("video/*")
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+
+                PythonActivity.mActivity.startActivityForResult(
+                    intent, self.video_request_code
+                )
+            except Exception as e:
+                self.status = f"Video picker error: {e}"
+        else:
+            # Plyer expects MIME categories here, not a tuple of extensions.
+            filechooser.open_file(
+                on_selection=self.video_selected,
+                filters=["video"],
+            )
+
+    def _on_video_result(self, request_code, result_code, intent):
+        if request_code != self.video_request_code:
+            return
+
+        try:
+            from android import activity
+            activity.unbind(on_activity_result=self._on_video_result)
+        except Exception:
+            pass
+
+        if intent is None:
+            self.status = "No video selected."
+            return
+
+        try:
+            from jnius import autoclass
+            Activity = autoclass("android.app.Activity")
+
+            if result_code != Activity.RESULT_OK:
+                self.status = "Video selection cancelled."
+                return
+
+            uri = intent.getData()
+            if uri is None:
+                self.status = "Android returned an empty video URI."
+                return
+
+            self.video_selected(str(uri.toString()))
+        except Exception as e:
+            self.status = f"Video selection error: {e}"
 
     def video_selected(self, files):
+        """Accept either Plyer's list result or a single Android content URI."""
         if not files:
+            self.status = "No video was returned by the picker."
             return
-        self.video_path = files[0]
-        self.status = f"Video selected: {Path(self.video_path).name}\nTap AUTO CLEAN VIDEO"
+
+        source = files[0] if isinstance(files, (list, tuple)) else files
+        if not source:
+            self.status = "The selected video path is empty."
+            return
+
+        source = str(source)
+        self.video_path = None
+        self.video_name = None
+
+        if source.startswith("content://"):
+            self.video_importing = True
+            self.status = "Importing selected video into app storage..."
+            threading.Thread(
+                target=self._import_video_worker,
+                args=(source,),
+                daemon=True,
+            ).start()
+            return
+
+        if not os.path.isfile(source):
+            self.status = f"Selected video is not a readable file: {source}"
+            return
+
+        self.video_path = source
+        self.video_name = Path(source).name
+        self.status = (
+            f"Video selected: {self.video_name}\nTap AUTO CLEAN VIDEO"
+        )
+
+    def _import_video_worker(self, source_uri):
+        try:
+            local_path = self._copy_video_to_cache(source_uri)
+            self.video_path = local_path
+            self.video_name = Path(local_path).name
+            self.set_status(
+                f"Video ready: {self.video_name}\nTap AUTO CLEAN VIDEO"
+            )
+        except Exception as e:
+            self.video_path = None
+            self.set_status(f"Video import failed: {e}")
+        finally:
+            self.video_importing = False
+
+    def _copy_video_to_cache(self, source_uri):
+        """Copy Android content:// data to a normal local path for OpenCV."""
+        if platform != "android" or not source_uri.startswith("content://"):
+            if not os.path.isfile(source_uri):
+                raise FileNotFoundError(source_uri)
+            return source_uri
+
+        from jnius import autoclass, jarray
+
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        OpenableColumns = autoclass(
+            "android.provider.OpenableColumns"
+        )
+        Uri = autoclass("android.net.Uri")
+
+        activity_instance = PythonActivity.mActivity
+        resolver = activity_instance.getContentResolver()
+        uri = Uri.parse(source_uri)
+
+        display_name = "selected_video.mp4"
+        cursor = None
+        try:
+            cursor = resolver.query(uri, None, None, None, None)
+            if cursor is not None and cursor.moveToFirst():
+                name_index = cursor.getColumnIndex(
+                    OpenableColumns.DISPLAY_NAME
+                )
+                if name_index >= 0:
+                    candidate = cursor.getString(name_index)
+                    if candidate:
+                        display_name = str(candidate)
+        finally:
+            if cursor is not None:
+                cursor.close()
+
+        # Keep the provider's filename extension where possible.
+        safe_name = Path(display_name).name.replace("/", "_").replace("\\", "_")
+        if not Path(safe_name).suffix:
+            safe_name += ".mp4"
+
+        import_dir = Path(self.user_data_dir) / "imports"
+        import_dir.mkdir(parents=True, exist_ok=True)
+        destination = import_dir / safe_name
+        temporary = import_dir / (safe_name + ".part")
+
+        input_stream = resolver.openInputStream(uri)
+        if input_stream is None:
+            raise RuntimeError("Android could not open the selected video URI")
+
+        buffer = jarray.array([0] * 8192, "b")
+        try:
+            with open(temporary, "wb") as output:
+                while True:
+                    count = input_stream.read(buffer)
+                    if count == -1:
+                        break
+                    output.write(
+                        bytes((int(buffer[i]) & 255) for i in range(count))
+                    )
+        finally:
+            input_stream.close()
+
+        if not temporary.exists() or temporary.stat().st_size == 0:
+            if temporary.exists():
+                temporary.unlink()
+            raise RuntimeError("The imported video is empty")
+
+        temporary.replace(destination)
+        return str(destination)
 
     def start_auto_video(self):
         if self.processing:
             self.status = "Video is already processing..."
             return
+        if self.video_importing:
+            self.status = "Please wait: video is still importing..."
+            return
         if not self.video_path:
             self.status = "Choose a video first."
             return
+        if not os.path.isfile(self.video_path):
+            self.status = "Imported video file is missing. Choose it again."
+            return
+
         self.processing = True
         self.status = "Detecting static bright region..."
         threading.Thread(target=self._process_video_worker, daemon=True).start()
@@ -337,55 +517,75 @@ class SmartInpainting(App):
         return full_mask
 
     def _process_video_worker(self):
+        cap = None
+        out = None
         try:
-            cap = cv2.VideoCapture(self.video_path)
+            video_file = str(Path(self.video_path).resolve())
+            if not os.path.isfile(video_file):
+                raise FileNotFoundError(video_file)
+
+            cap = cv2.VideoCapture(video_file)
             if not cap.isOpened():
-                self.set_status("Could not open video file.")
-                return
+                raise RuntimeError(
+                    "OpenCV could not decode this video. Try an MP4/H.264 file."
+                )
 
             width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
             height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
             fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
             total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
 
+            if width <= 0 or height <= 0:
+                raise RuntimeError("Video has invalid frame dimensions")
+
             mask = self._detect_corner_mask(cap, width, height, total)
             if not np.any(mask):
                 self.set_status("No static bright corner region detected.")
-                cap.release()
                 return
 
-            folder = (
-                Path("/storage/emulated/0/Movies/FlowCleanAI")
-                if platform == "android"
-                else Path(self.user_data_dir) / "exports"
-            )
+            folder = Path(self.user_data_dir) / "exports"
             folder.mkdir(parents=True, exist_ok=True)
-            dest = folder / (Path(self.video_path).stem + "_cleaned.mp4")
+            source_name = self.video_name or Path(video_file).name
+            dest = folder / (Path(source_name).stem + "_cleaned.mp4")
 
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
             out = cv2.VideoWriter(str(dest), fourcc, fps, (width, height))
-            flag = cv2.INPAINT_NS if self.method == "ns" else cv2.INPAINT_TELEA
+            if not out.isOpened():
+                raise RuntimeError(
+                    "OpenCV could not create the output MP4 on this device."
+                )
 
+            flag = cv2.INPAINT_NS if self.method == "ns" else cv2.INPAINT_TELEA
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             done = 0
+
             while True:
                 ok, frame = cap.read()
                 if not ok:
                     break
+
                 cleaned = cv2.inpaint(frame, mask, 5, flag)
                 out.write(cleaned)
                 done += 1
-                if done == 1 or done % 5 == 0 or done == total:
+
+                if done == 1 or done % 5 == 0 or (total and done == total):
                     self.set_status(
                         f"Processing frame {done}/{total if total else '?'}..."
                     )
 
-            cap.release()
-            out.release()
-            self.set_status(f"Video saved (no audio): {dest.name}\n{dest}")
+            if done == 0:
+                raise RuntimeError("No video frames could be decoded")
+
+            self.set_status(
+                f"Video saved (no audio): {dest.name}\nSaved in app exports."
+            )
         except Exception as e:
             self.set_status(f"Video error: {e}")
         finally:
+            if cap is not None:
+                cap.release()
+            if out is not None:
+                out.release()
             self.processing = False
 
 
