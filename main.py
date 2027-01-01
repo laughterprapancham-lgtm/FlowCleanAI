@@ -672,6 +672,87 @@ class SmartInpainting(App):
         resolver.update(item_uri, ready, None, None)
         return str(item_uri.toString())
 
+    def _encode_video_android(self, next_frame, destination, width, height, fps):
+        """Encode BGR frames as MP4/H.264 with Android's native MediaCodec."""
+        from jnius import autoclass, jarray
+        MediaCodec = autoclass("android.media.MediaCodec")
+        MediaFormat = autoclass("android.media.MediaFormat")
+        MediaMuxer = autoclass("android.media.MediaMuxer")
+        BufferInfo = autoclass("android.media.MediaCodec$BufferInfo")
+        CodecInfo = autoclass("android.media.MediaCodecInfo")
+        mime = "video/avc"
+        fmt = MediaFormat.createVideoFormat(mime, int(width), int(height))
+        fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                       CodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar)
+        fmt.setInteger(MediaFormat.KEY_BIT_RATE,
+                       max(800000, int(width * height * fps * 0.10)))
+        fmt.setInteger(MediaFormat.KEY_FRAME_RATE, int(max(1, round(fps))))
+        fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+        codec = None
+        muxer = None
+        muxer_started = False
+        frame_count = 0
+        try:
+            codec = MediaCodec.createEncoderByType(mime)
+            codec.configure(fmt, None, None, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.start()
+            muxer = MediaMuxer(str(destination), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            info = BufferInfo()
+            input_done = False
+            output_done = False
+            while not output_done:
+                if not input_done:
+                    ok, frame = next_frame()
+                    input_index = codec.dequeueInputBuffer(10000)
+                    if input_index >= 0:
+                        input_buffer = codec.getInputBuffer(input_index)
+                        input_buffer.clear()
+                        if ok and frame is not None:
+                            yuv = cv2.cvtColor(frame, cv2.COLOR_BGR2YUV_I420)
+                            raw = yuv.tobytes()
+                            signed = [v if v < 128 else v - 256 for v in raw]
+                            input_buffer.put(jarray('b', signed))
+                            pts = int(frame_count * 1000000.0 / max(1.0, float(fps)))
+                            codec.queueInputBuffer(input_index, 0, len(raw), pts, 0)
+                            frame_count += 1
+                        else:
+                            pts = int(frame_count * 1000000.0 / max(1.0, float(fps)))
+                            codec.queueInputBuffer(input_index, 0, 0, pts,
+                                                   MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            input_done = True
+
+                output_index = codec.dequeueOutputBuffer(info, 10000)
+                if output_index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED:
+                    track = muxer.addTrack(codec.getOutputFormat())
+                    muxer.start()
+                    muxer_started = True
+                elif output_index >= 0:
+                    output_buffer = codec.getOutputBuffer(output_index)
+                    if info.size > 0 and muxer_started:
+                        output_buffer.position(info.offset)
+                        output_buffer.limit(info.offset + info.size)
+                        muxer.writeSampleData(track, output_buffer, info)
+                    flags = info.flags
+                    codec.releaseOutputBuffer(output_index, False)
+                    if flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM:
+                        output_done = True
+            if frame_count == 0 or not muxer_started:
+                raise RuntimeError("Android H.264 encoder did not produce video output")
+        finally:
+            if codec is not None:
+                try:
+                    codec.stop()
+                except Exception:
+                    pass
+                codec.release()
+            if muxer is not None:
+                if muxer_started:
+                    try:
+                        muxer.stop()
+                    except Exception:
+                        pass
+                muxer.release()
+
     def _process_video_worker(self):
         cap = None
         out = None
@@ -732,50 +813,48 @@ class SmartInpainting(App):
             source_name = self.video_name or Path(video_file).name
             dest = folder / (Path(source_name).stem + "_cleaned.mp4")
 
-            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-            out = cv2.VideoWriter(
-                str(dest), fourcc, fps, (output_width, output_height)
-            )
-            if not out.isOpened():
-                raise RuntimeError(
-                    "OpenCV could not create the output MP4 on this device."
+            flag = cv2.INPAINT_NS if self.method == "ns" else cv2.INPAINT_TELEA
+
+            # OpenCV Android builds commonly ship without an MP4 writer.
+            # Use Android MediaCodec on-device instead of relying on mp4v.
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 1)
+            pending = [first_frame]
+            def next_clean_frame():
+                if pending:
+                    frame_now = pending.pop()
+                    ok_now = True
+                else:
+                    ok_now, frame_now = cap.read()
+                if not ok_now or frame_now is None:
+                    return False, None
+                if frame_now.shape[1] != width or frame_now.shape[0] != height:
+                    frame_now = cv2.resize(frame_now, (width, height), interpolation=cv2.INTER_AREA)
+                frame_now = frame_now[:output_height, :output_width]
+                return True, cv2.inpaint(
+                    frame_now, mask[:output_height, :output_width], 5, flag
                 )
 
-            flag = cv2.INPAINT_NS if self.method == "ns" else cv2.INPAINT_TELEA
-            # Corner detection seeks through sample frames; resume after the first frame.
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 1)
-
-            # Process the already-decoded first frame, then continue from frame 2.
-            done = 0
-            frame = first_frame
-            while True:
-                if frame is None:
-                    ok, frame = cap.read()
-                    if not ok or frame is None:
+            if platform == "android":
+                self._encode_video_android(
+                    next_clean_frame, dest, output_width, output_height, fps
+                )
+                done = 1
+            else:
+                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                out = cv2.VideoWriter(
+                    str(dest), fourcc, fps, (output_width, output_height)
+                )
+                if not out.isOpened():
+                    raise RuntimeError("OpenCV could not create the output MP4 on this device.")
+                done = 0
+                while True:
+                    ok_frame, clean_frame = next_clean_frame()
+                    if not ok_frame:
                         break
-
-                if frame.shape[1] != width or frame.shape[0] != height:
-                    frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
-                if output_width != width or output_height != height:
-                    frame = frame[:output_height, :output_width]
-
-                frame_mask = mask[:output_height, :output_width]
-                cleaned = cv2.inpaint(frame, frame_mask, 5, flag)
-                out.write(cleaned)
-                done += 1
-
-                frame = None
-                if done == 1 or done % 5 == 0 or (total and done == total):
-                    if total > 0:
-                        percent = min(100, int(done * 100 / total))
-                        self.set_status(
-                            f"Cleaning: {percent}% (frame {done}/{total})..."
-                        )
-                    else:
-                        self.set_status(f"Cleaning: frame {done}...")
-
-            if done == 0:
-                raise RuntimeError("No video frames could be decoded")
+                    out.write(clean_frame)
+                    done += 1
+                out.release()
+                out = None
 
             # Finalize the MP4 before any Gallery read/copy operation.
             out.release()
