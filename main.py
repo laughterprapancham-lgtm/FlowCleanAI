@@ -730,6 +730,15 @@ class SmartInpainting(App):
             if done == 0:
                 raise RuntimeError("No video frames could be decoded")
 
+            # Finalize the MP4 before any Gallery read/copy operation.
+            out.release()
+            out = None
+            cap.release()
+            cap = None
+
+            if not dest.exists() or dest.stat().st_size <= 0:
+                raise RuntimeError("Processed output MP4 is empty.")
+
             gallery_message = "Saved in app-private exports."
             if platform == "android":
                 try:
