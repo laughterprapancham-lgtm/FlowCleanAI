@@ -1,40 +1,96 @@
-name: Build Image Cropper APK
+name: Build FlowCleanAI Android APK
+
 on:
   push:
     branches: [main]
   workflow_dispatch:
+
 permissions:
   contents: read
   actions: write
+
 jobs:
   build:
     runs-on: ubuntu-22.04
+
+    env:
+      ANDROID_SDK_ROOT: /home/runner/.buildozer/android/platform/android-sdk
+      ANDROID_HOME: /home/runner/.buildozer/android/platform/android-sdk
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - uses: actions/setup-python@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.10'
-      - name: Install build dependencies
+
+      - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y git zip unzip openjdk-17-jdk python3-pip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
-          pip install --upgrade pip
-          pip install buildozer cython==0.29.36
-      - name: Install Android Build Tools 33.0.2
+          sudo apt-get install -y \
+            git zip unzip wget curl \
+            autoconf libtool pkg-config \
+            zlib1g-dev libncurses5-dev libncursesw5-dev \
+            cmake libffi-dev libssl-dev \
+            build-essential
+
+      - name: Install Buildozer and Cython
         run: |
-          mkdir -p $HOME/.buildozer/android/platform/android-sdk
-          yes | sdkmanager --sdk_root=$HOME/.buildozer/android/platform/android-sdk "build-tools;33.0.2" || true
+          python -m pip install --upgrade pip
+          pip install buildozer==1.6.0 cython==0.29.36
+
+      - name: Install Android SDK Command-line Tools
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK="$ANDROID_SDK_ROOT"
+          mkdir -p "$SDK/cmdline-tools"
+
+          cd "$RUNNER_TEMP"
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-14742923_latest.zip \
+            -O android-cmdline-tools.zip
+
+          mkdir -p "$RUNNER_TEMP/android-tools"
+          unzip -q android-cmdline-tools.zip -d "$RUNNER_TEMP/android-tools"
+
+          mkdir -p "$SDK/cmdline-tools/latest"
+          cp -a "$RUNNER_TEMP/android-tools/cmdline-tools/." \
+            "$SDK/cmdline-tools/latest/"
+
+          mkdir -p "$SDK/tools/bin"
+          ln -sf "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK/tools/bin/sdkmanager"
+
+          echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            --sdk_root="$SDK" --licenses || true
+
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            --sdk_root="$SDK" \
+            "platform-tools" \
+            "platforms;android-32" \
+            "build-tools;33.0.2" \
+            "ndk;28.2.13676358"
+
       - name: Build debug APK
         run: |
           yes | buildozer -v android debug
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: ImageCropper-Android-APK
+          name: FlowCleanAI-Android-APK
           path: bin/*.apk
           if-no-files-found: error
           retention-days: 14
