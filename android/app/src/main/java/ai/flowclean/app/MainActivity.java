@@ -28,7 +28,6 @@ public class MainActivity extends Activity {
     private VideoView videoView;
 
     private int dp(float v) { return (int)(v * getResources().getDisplayMetrics().density + 0.5f); }
-    private GradientDrawableCompat unused;
     private android.graphics.drawable.GradientDrawable bg(int color, int radius) {
         android.graphics.drawable.GradientDrawable d = new android.graphics.drawable.GradientDrawable();
         d.setColor(color); d.setCornerRadius(dp(radius)); return d;
@@ -136,7 +135,7 @@ public class MainActivity extends Activity {
             bitmap.compress(Bitmap.CompressFormat.JPEG,92,stream); stream.close();
             status.setText("Frame saved to Pictures/FlowCleanAI.");
         } catch(Exception e) { status.setText("Frame extraction failed: "+e.getMessage()); }
-        finally { if(bitmap!=null)bitmap.recycle(); }
+        finally { /* ImageView retains the preview bitmap. */ }
     }
     @Override protected void onDestroy() { if(retriever!=null)try{retriever.release();}catch(Exception ignored){} super.onDestroy(); }
 }
