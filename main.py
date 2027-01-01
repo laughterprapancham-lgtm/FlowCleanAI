@@ -524,13 +524,21 @@ class SmartInpainting(App):
             boxes = self._candidate_regions(gray, bgr, corner_bias=True)
             h, w = gray.shape[:2]
             mask = np.zeros((h, w), np.uint8)
+            # Build the inpaint mask from actual candidate pixels, not filled
+            # rectangles. This reduces unnecessary damage to nearby scenery.
+            blur = cv2.GaussianBlur(gray, (0, 0), 2.0)
+            detail = cv2.absdiff(gray, blur)
+            raw = cv2.bitwise_and(cv2.inRange(gray, 178, 255),
+                                  cv2.inRange(detail, 0, 65))
+            hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+            coloured = cv2.inRange(hsv, np.array([0, 75, 150], np.uint8),
+                                   np.array([179, 255, 255], np.uint8))
+            raw = cv2.bitwise_or(raw, cv2.bitwise_and(coloured, cv2.inRange(detail, 0, 65)))
             for x, y, bw, bh in boxes:
-                # Fill candidate boxes with a slightly inset rounded region;
-                # dilate to include antialiased watermark edges.
                 x0, y0 = max(0, x), max(0, y)
                 x1, y1 = min(w, x+bw), min(h, y+bh)
                 if x1 > x0 and y1 > y0:
-                    cv2.rectangle(mask, (x0, y0), (x1-1, y1-1), 255, -1)
+                    mask[y0:y1, x0:x1] = raw[y0:y1, x0:x1]
             if boxes:
                 mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), iterations=1)
             self.mask = mask
