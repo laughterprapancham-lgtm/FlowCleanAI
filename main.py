@@ -200,18 +200,27 @@ class SmartInpainting(App):
         try:
             source = str(source)
             if source.startswith("content://"):
-                source, _ = self._copy_content_uri_to_private_file(
+                source, display_name, copied_bytes = self._copy_uri_to_file(
                     source, "selected_image"
                 )
             if not os.path.isfile(source):
                 raise FileNotFoundError(source)
             self.path = source
+            file_size = os.path.getsize(self.path)
+            if file_size <= 0:
+                raise RuntimeError("Selected image is empty (0 bytes). Please choose it again.")
+            with Image.open(self.path) as opened:
+                opened.verify()
             with Image.open(self.path) as opened:
                 self.image = ImageOps.exif_transpose(opened).convert("RGB")
             self.mask = np.zeros((self.image.height, self.image.width), np.uint8)
             self.fixed = None
             self.strokes = []
-            self.status = f"Loaded image {self.image.width}x{self.image.height}. Paint over area."
+            size_kb = file_size / 1024.0
+            self.status = (
+                f"Loaded image ({size_kb:.0f} KB) "
+                f"{self.image.width}x{self.image.height}. Paint over area."
+            )
             self.show(self.image)
         except Exception as e:
             self.status = f"Open failed: {e}"
@@ -389,13 +398,15 @@ class SmartInpainting(App):
 
     def _import_video_worker(self, source_uri):
         try:
-            local_path, display_name = self._copy_content_uri_to_private_file(
+            local_path, display_name, copied_bytes = self._copy_uri_to_file(
                 source_uri, "flowclean_import"
             )
             self.video_path = local_path
             self.video_name = display_name
+            size_mb = copied_bytes / (1024.0 * 1024.0)
             self.set_status(
-                f"Video ready: {display_name}\nTap AUTO CLEAN VIDEO"
+                f"Video ready ({size_mb:.1f} MB): {display_name}\n"
+                "Tap AUTO CLEAN VIDEO"
             )
         except Exception as e:
             self.video_path = None
@@ -403,24 +414,26 @@ class SmartInpainting(App):
         finally:
             self.video_importing = False
 
-    def _copy_content_uri_to_private_file(self, source_uri, prefix):
-        """Copy Android SAF content:// data to app-private storage using Java byte[]."""
+    def _copy_uri_to_file(self, source_uri, prefix):
+        """Copy a SAF URI via Java NIO channels; return path, name and byte count."""
         if platform != "android" or not source_uri.startswith("content://"):
             if not os.path.isfile(source_uri):
                 raise FileNotFoundError(source_uri)
-            return source_uri, Path(source_uri).name
+            size = os.path.getsize(source_uri)
+            if size <= 0:
+                raise RuntimeError("Selected file is empty (0 bytes).")
+            return source_uri, Path(source_uri).name, size
 
         from jnius import autoclass
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
         OpenableColumns = autoclass("android.provider.OpenableColumns")
         Uri = autoclass("android.net.Uri")
-        Byte = autoclass("java.lang.Byte")
-        JavaArray = autoclass("java.lang.reflect.Array")
         FileOutputStream = autoclass("java.io.FileOutputStream")
+        Channels = autoclass("java.nio.channels.Channels")
 
         resolver = PythonActivity.mActivity.getContentResolver()
         uri = Uri.parse(source_uri)
-        display_name = prefix + ".mp4"
+        display_name = prefix + (".mp4" if prefix == "flowclean_import" else ".png")
         cursor = None
         try:
             cursor = resolver.query(uri, None, None, None, None)
@@ -434,36 +447,60 @@ class SmartInpainting(App):
             if cursor is not None:
                 cursor.close()
 
-        suffix = Path(display_name).suffix
-        if not suffix:
+        suffix = Path(display_name).suffix.lower()
+        allowed = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif",
+                   ".mp4", ".mov", ".mkv", ".avi", ".webm", ".3gp"}
+        if suffix not in allowed:
             suffix = ".mp4" if prefix == "flowclean_import" else ".img"
+
         import_dir = Path(self.user_data_dir) / "imports"
         import_dir.mkdir(parents=True, exist_ok=True)
-        destination = import_dir / (prefix + suffix.lower())
-        temporary = import_dir / (prefix + suffix.lower() + ".part")
+        destination = import_dir / (prefix + suffix)
+        temporary = import_dir / (prefix + suffix + ".part")
 
         input_stream = None
         fos = None
+        source_channel = None
+        target_channel = None
         try:
             input_stream = resolver.openInputStream(uri)
             if input_stream is None:
-                raise RuntimeError("Android could not open the selected URI")
-            buffer = JavaArray.newInstance(Byte.TYPE, 65536)
+                raise RuntimeError("Android could not open the selected content URI")
+
+            # Transfer through Java NIO channels. This avoids PyJNIus byte[] conversion.
+            source_channel = Channels.newChannel(input_stream)
             fos = FileOutputStream(str(temporary))
+            target_channel = fos.getChannel()
+
+            copied = 0
+            chunk_limit = 8 * 1024 * 1024
             while True:
-                count = input_stream.read(buffer)
-                if count == -1:
+                transferred = target_channel.transferFrom(
+                    source_channel, copied, chunk_limit
+                )
+                if transferred <= 0:
                     break
-                fos.write(buffer, 0, count)
-            fos.flush()
+                copied += int(transferred)
+
+            target_channel.force(True)
         except Exception as e:
             try:
                 if temporary.exists():
                     temporary.unlink()
             except Exception:
                 pass
-            raise RuntimeError(f"Could not copy Android file URI: {e}")
+            raise RuntimeError(f"Android URI copy failed: {e}")
         finally:
+            if target_channel is not None:
+                try:
+                    target_channel.close()
+                except Exception:
+                    pass
+            if source_channel is not None:
+                try:
+                    source_channel.close()
+                except Exception:
+                    pass
             if fos is not None:
                 try:
                     fos.close()
@@ -475,12 +512,14 @@ class SmartInpainting(App):
                 except Exception:
                     pass
 
-        if not temporary.exists() or temporary.stat().st_size <= 0:
+        copied_bytes = temporary.stat().st_size if temporary.exists() else 0
+        if copied_bytes <= 0:
             if temporary.exists():
                 temporary.unlink()
-            raise RuntimeError("The selected file was copied as an empty file")
+            raise RuntimeError("Android copied 0 bytes. The selected file is empty or unreadable.")
+
         temporary.replace(destination)
-        return str(destination), display_name
+        return str(destination), display_name, copied_bytes
 
     def start_auto_video(self):
         if self.processing:
@@ -531,7 +570,7 @@ class SmartInpainting(App):
         return full_mask
 
     def _export_video_to_gallery(self, source_path, display_name):
-        """Best-effort MediaStore export on Android 10+."""
+        """Best-effort MediaStore export on Android 10+ using Java NIO channels."""
         if platform != "android":
             return None
 
@@ -543,9 +582,8 @@ class SmartInpainting(App):
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
         ContentValues = autoclass("android.content.ContentValues")
         MediaVideo = autoclass("android.provider.MediaStore$Video$Media")
-        Byte = autoclass("java.lang.Byte")
-        JavaArray = autoclass("java.lang.reflect.Array")
         FileInputStream = autoclass("java.io.FileInputStream")
+        Channels = autoclass("java.nio.channels.Channels")
 
         resolver = PythonActivity.mActivity.getContentResolver()
         values = ContentValues()
@@ -561,18 +599,28 @@ class SmartInpainting(App):
 
         input_stream = None
         output_stream = None
+        source_channel = None
+        target_channel = None
         try:
             input_stream = FileInputStream(str(source_path))
             output_stream = resolver.openOutputStream(item_uri, "w")
             if output_stream is None:
                 raise RuntimeError("MediaStore output stream unavailable")
-            buffer = JavaArray.newInstance(Byte.TYPE, 65536)
+            source_channel = Channels.newChannel(input_stream)
+            target_channel = Channels.newChannel(output_stream)
+
+            copied = 0
             while True:
-                count = input_stream.read(buffer)
-                if count == -1:
+                transferred = target_channel.transferFrom(
+                    source_channel, copied, 8 * 1024 * 1024
+                )
+                if transferred <= 0:
                     break
-                output_stream.write(buffer, 0, count)
-            output_stream.flush()
+                copied += int(transferred)
+
+            if copied <= 0:
+                raise RuntimeError("Gallery export copied 0 bytes")
+
         except Exception:
             try:
                 resolver.delete(item_uri, None, None)
@@ -580,6 +628,16 @@ class SmartInpainting(App):
                 pass
             raise
         finally:
+            if target_channel is not None:
+                try:
+                    target_channel.close()
+                except Exception:
+                    pass
+            if source_channel is not None:
+                try:
+                    source_channel.close()
+                except Exception:
+                    pass
             if output_stream is not None:
                 try:
                     output_stream.close()
