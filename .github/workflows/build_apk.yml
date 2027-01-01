@@ -83,6 +83,11 @@ jobs:
             "build-tools;33.0.2" \
             "ndk;28.2.13676358"
 
+      - name: Clean previous Android build
+        run: |
+          rm -rf .buildozer
+          rm -rf bin
+
       - name: Build debug APK
         run: |
           yes | buildozer -v android debug
