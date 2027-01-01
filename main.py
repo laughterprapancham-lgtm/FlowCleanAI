@@ -336,6 +336,15 @@ class SmartInpainting(App):
             Color(1, 1, 1, 1)
             tex = CoreImage(buf, ext="png").texture
             Rectangle(texture=tex, pos=draw_pos, size=(draw_w, draw_h))
+            if im is self.image and self.image_scanned:
+                for bx, by, bw, bh in self.image_boxes:
+                    Color(1, .08, .06, .95)
+                    Line(
+                        rectangle=(draw_pos[0] + bx * scale,
+                                   draw_pos[1] + (image_h - by - bh) * scale,
+                                   max(2, bw * scale), max(2, bh * scale)),
+                        width=2.0,
+                    )
 
     def scan_image(self):
         if self.image is None:
