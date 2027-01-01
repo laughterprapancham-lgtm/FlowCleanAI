@@ -162,12 +162,21 @@ class SmartInpainting(App):
     video_importing = False
     video_request_code = 49281
     processing = False
+    picker_bound = False
+    image_request_code = 49280
     strokes = []
     current = []
 
     def build(self):
         self.root = Builder.load_string(KV)
         self.root.ids.paint.app = self
+        if platform == "android":
+            try:
+                from android import activity
+                activity.bind(on_activity_result=self._on_picker_result)
+                self.picker_bound = True
+            except Exception as e:
+                self.status = f"Android picker setup error: {e}"
         return self.root
 
     def set_status(self, text):
@@ -175,17 +184,30 @@ class SmartInpainting(App):
 
     # --- IMAGE SELECTION & INPAINTING ---
     def pick(self):
-        filechooser.open_file(
-            on_selection=self.selected,
-            filters=[("Images", "*.png", "*.jpg", "*.jpeg", "*.webp")],
-        )
+        if platform == "android":
+            self._launch_document_picker("image/*", self.image_request_code)
+        else:
+            filechooser.open_file(
+                on_selection=self.selected,
+                filters=["image"],
+            )
 
     def selected(self, files):
         if not files:
+            self.status = "No image selected."
             return
+        source = files[0] if isinstance(files, (list, tuple)) else files
         try:
-            self.path = files[0]
-            self.image = ImageOps.exif_transpose(Image.open(self.path)).convert("RGB")
+            source = str(source)
+            if source.startswith("content://"):
+                source, _ = self._copy_content_uri_to_private_file(
+                    source, "selected_image"
+                )
+            if not os.path.isfile(source):
+                raise FileNotFoundError(source)
+            self.path = source
+            with Image.open(self.path) as opened:
+                self.image = ImageOps.exif_transpose(opened).convert("RGB")
             self.mask = np.zeros((self.image.height, self.image.width), np.uint8)
             self.fixed = None
             self.strokes = []
@@ -283,67 +305,52 @@ class SmartInpainting(App):
             self.status = f"Save failed: {e}"
 
     # --- VIDEO SELECTION & AUTO CLEAN ---
+    def _launch_document_picker(self, mime_type, request_code):
+        try:
+            from jnius import autoclass
+            Intent = autoclass("android.content.Intent")
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            intent = Intent()
+            intent.setAction(Intent.ACTION_OPEN_DOCUMENT)
+            intent.addCategory(Intent.CATEGORY_OPENABLE)
+            intent.setType(mime_type)
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            PythonActivity.mActivity.startActivityForResult(intent, request_code)
+        except Exception as e:
+            self.status = f"File picker error: {e}"
+
     def pick_video(self):
-        """Use Android's Storage Access Framework on Android devices."""
+        if self.processing or self.video_importing:
+            self.status = "Please wait until the current video task finishes."
+            return
         if platform == "android":
-            try:
-                from android import activity
-                from jnius import autoclass
-
-                Intent = autoclass("android.content.Intent")
-                PythonActivity = autoclass("org.kivy.android.PythonActivity")
-
-                self.video_request_code = 49281
-                activity.bind(on_activity_result=self._on_video_result)
-
-                intent = Intent()
-                intent.setAction(Intent.ACTION_OPEN_DOCUMENT)
-                intent.addCategory(Intent.CATEGORY_OPENABLE)
-                intent.setType("video/*")
-                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-
-                PythonActivity.mActivity.startActivityForResult(
-                    intent, self.video_request_code
-                )
-            except Exception as e:
-                self.status = f"Video picker error: {e}"
+            self._launch_document_picker("video/*", self.video_request_code)
         else:
-            # Plyer expects MIME categories here, not a tuple of extensions.
             filechooser.open_file(
                 on_selection=self.video_selected,
                 filters=["video"],
             )
 
-    def _on_video_result(self, request_code, result_code, intent):
-        if request_code != self.video_request_code:
+    def _on_picker_result(self, request_code, result_code, intent):
+        if request_code not in (self.image_request_code, self.video_request_code):
             return
-
-        try:
-            from android import activity
-            activity.unbind(on_activity_result=self._on_video_result)
-        except Exception:
-            pass
-
-        if intent is None:
-            self.status = "No video selected."
-            return
-
         try:
             from jnius import autoclass
             Activity = autoclass("android.app.Activity")
-
-            if result_code != Activity.RESULT_OK:
-                self.status = "Video selection cancelled."
+            if result_code != Activity.RESULT_OK or intent is None:
+                self.set_status("File selection cancelled.")
                 return
-
             uri = intent.getData()
             if uri is None:
-                self.status = "Android returned an empty video URI."
+                self.set_status("Android returned an empty file URI.")
                 return
-
-            self.video_selected(str(uri.toString()))
+            uri_text = str(uri.toString())
+            if request_code == self.image_request_code:
+                self.selected(uri_text)
+            else:
+                self.video_selected(uri_text)
         except Exception as e:
-            self.status = f"Video selection error: {e}"
+            self.set_status(f"File selection error: {e}")
 
     def video_selected(self, files):
         """Accept either Plyer's list result or a single Android content URI."""
