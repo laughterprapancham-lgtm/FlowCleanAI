@@ -555,33 +555,86 @@ class SmartInpainting(App):
         threading.Thread(target=self._process_video_worker, daemon=True).start()
 
     def _detect_corner_mask(self, cap, width, height, total_frames):
-        # निचले-दाएँ कोने (25%) से कुछ सैंपल फ्रेम लेकर स्थिर चमकीला क्षेत्र पहचानें
-        y1 = int(height * 0.75)
-        x1 = int(width * 0.75)
-        sample_indices = np.linspace(
-            0, max(0, total_frames - 1), min(12, max(1, total_frames)), dtype=int
-        )
-        grays = []
-        for idx in sample_indices:
+        """
+        Detect a persistent bright logo/watermark anywhere in the frame.
+        Corner regions are checked with a slightly more sensitive threshold,
+        then small stable connected components across the full frame are kept.
+        """
+        sample_count = min(24, max(1, total_frames if total_frames > 0 else 12))
+        if total_frames > 0:
+            indices = np.linspace(0, max(0, total_frames - 1),
+                                  sample_count, dtype=int)
+        else:
+            indices = np.arange(sample_count, dtype=int)
+
+        samples = []
+        for idx in indices:
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
             ok, frame = cap.read()
-            if ok:
-                roi = frame[y1:height, x1:width]
-                grays.append(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32))
-        if not grays:
+            if not ok or frame is None:
+                continue
+            if frame.shape[1] != width or frame.shape[0] != height:
+                frame = cv2.resize(frame, (width, height),
+                                   interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            samples.append(gray.astype(np.float32))
+
+        if len(samples) < 2:
             return np.zeros((height, width), np.uint8)
 
-        stack = np.stack(grays, axis=0)
+        stack = np.stack(samples, axis=0)
         mean_val = np.mean(stack, axis=0)
         std_val = np.std(stack, axis=0)
 
-        # चमकीला (mean > 170) और स्थिर (std < 35) हिस्सा चुनें
-        roi_mask = ((mean_val > 170) & (std_val < 35)).astype(np.uint8) * 255
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-        roi_mask = cv2.dilate(roi_mask, kernel, iterations=2)
+        # Stable bright pixels anywhere in the image. The lower variance
+        # requirement rejects moving highlights and most scene content.
+        stable = (mean_val >= 178) & (std_val <= 20)
+        # A little extra sensitivity in the four corner zones, where
+        # channel logos/watermarks are commonly placed.
+        corner = np.zeros((height, width), dtype=bool)
+        y_band = max(1, int(height * 0.28))
+        x_band = max(1, int(width * 0.28))
+        corner[:y_band, :x_band] = True
+        corner[:y_band, width-x_band:] = True
+        corner[height-y_band:, :x_band] = True
+        corner[height-y_band:, width-x_band:] = True
+        stable |= corner & (mean_val >= 155) & (std_val <= 28)
 
+        raw = stable.astype(np.uint8) * 255
+        # Join anti-aliased letters and small gaps before component filtering.
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        raw = cv2.morphologyEx(raw, cv2.MORPH_CLOSE, kernel, iterations=2)
+
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            raw, connectivity=8
+        )
         full_mask = np.zeros((height, width), np.uint8)
-        full_mask[y1:height, x1:width] = roi_mask
+        frame_area = float(width * height)
+        min_area = max(8, int(frame_area * 0.000015))
+        max_area = int(frame_area * 0.025)
+
+        for label in range(1, count):
+            x, y, w, h, area = [int(v) for v in stats[label]]
+            if area < min_area or area > max_area:
+                continue
+            if w < 2 or h < 2:
+                continue
+            # Exclude long static borders/subtitles; watermark components are
+            # normally compact. Permit moderately wide wordmarks.
+            aspect = float(w) / max(1.0, float(h))
+            if aspect > 12.0 or aspect < 0.08:
+                continue
+            component = (labels[y:y+h, x:x+w] == label).astype(np.uint8) * 255
+            full_mask[y:y+h, x:x+w] = cv2.bitwise_or(
+                full_mask[y:y+h, x:x+w], component
+            )
+
+        if not np.any(full_mask):
+            return full_mask
+
+        # Expand slightly to cover anti-aliased edges around the detected mark.
+        expand = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        full_mask = cv2.dilate(full_mask, expand, iterations=2)
         return full_mask
 
     def _export_video_to_gallery(self, source_path, display_name):
