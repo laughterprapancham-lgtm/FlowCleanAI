@@ -3,7 +3,7 @@ import numpy as np, cv2
 from PIL import Image, ImageOps
 from kivy.app import App
 from kivy.lang import Builder
-from kivy.properties import StringProperty, NumericProperty
+from kivy.properties import StringProperty, NumericProperty, ObjectProperty
 from kivy.uix.widget import Widget
 from kivy.graphics import Color, Line, Ellipse
 from kivy.utils import platform
