@@ -46,6 +46,10 @@ BoxLayout:
     PaintArea:
         id: paint
         size_hint_y: 1
+    VideoPreview:
+        id: video_preview
+        size_hint_y: None
+        height: "74dp"
     Label:
         text: "Brush: " + str(int(app.brush)) + " px"
         size_hint_y: None
@@ -80,6 +84,9 @@ BoxLayout:
         Button:
             text: "SMART REPAIR"
             on_release: app.repair()
+        Button:
+            text: "PREVIEW WATERMARK"
+            on_release: app.preview_video_mark()
         Button:
             text: "AUTO CLEAN VIDEO"
             background_color: (.2, .75, .45, 1)
@@ -155,6 +162,44 @@ class PaintArea(Widget):
                      width=max(1, screen_size), cap="round", joint="round")
 
 
+class VideoPreview(Widget):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.app = None
+        self.bind(pos=self.redraw, size=self.redraw)
+        self._image = None
+        self._boxes = []
+
+    def set_preview(self, image, boxes):
+        self._image = image
+        self._boxes = boxes
+        self.redraw()
+
+    def redraw(self, *args):
+        self.canvas.clear()
+        with self.canvas:
+            Color(.10, .12, .17, 1)
+            Rectangle(pos=self.pos, size=self.size)
+            if self._image is None:
+                return
+            buf = BytesIO()
+            self._image.save(buf, format="PNG")
+            buf.seek(0)
+            texture = CoreImage(buf, ext="png").texture
+            iw, ih = self._image.size
+            scale = min(self.width / max(1, iw), self.height / max(1, ih))
+            dw, dh = iw * scale, ih * scale
+            left = self.x + (self.width - dw) / 2
+            bottom = self.y + (self.height - dh) / 2
+            Rectangle(texture=texture, pos=(left, bottom), size=(dw, dh))
+            for x, y, w, h in self._boxes:
+                Color(1, .12, .08, .95)
+                Line(rectangle=(left + x * scale,
+                                bottom + (ih - y - h) * scale,
+                                max(2, w * scale), max(2, h * scale)),
+                     width=2.2)
+
+
 class SmartInpainting(App):
     status = StringProperty("Choose an image to paint or a video to auto-clean.")
     brush = NumericProperty(24)
@@ -172,10 +217,15 @@ class SmartInpainting(App):
     image_request_code = 49280
     strokes = []
     current = []
+    video_mask = None
+    video_preview_frame = None
+    video_boxes = []
+    video_detecting = False
 
     def build(self):
         self.root = Builder.load_string(KV)
         self.root.ids.paint.app = self
+        self.root.ids.video_preview.app = self
         self.strokes = []
         self.current = []
         if platform == "android":
@@ -535,6 +585,63 @@ class SmartInpainting(App):
 
         temporary.replace(destination)
         return str(destination), display_name, copied_bytes
+
+    def preview_video_mark(self):
+        if self.video_importing or self.processing or self.video_detecting:
+            self.status = "Please wait for the current video task."
+            return
+        if not self.video_path or not os.path.isfile(self.video_path):
+            self.status = "Choose a video first."
+            return
+        self.video_detecting = True
+        self.status = "Scanning video for watermark/logo..."
+        threading.Thread(target=self._preview_video_worker, daemon=True).start()
+
+    def _preview_video_worker(self):
+        cap = None
+        try:
+            cap = cv2.VideoCapture(str(self.video_path))
+            if not cap.isOpened():
+                raise RuntimeError("Cannot open selected video for preview.")
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                raise RuntimeError("Cannot decode a preview frame.")
+            height, width = frame.shape[:2]
+            total = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+            mask = self.video_mask
+            if mask is None or mask.shape != (height, width):
+                mask = self._detect_corner_mask(cap, width, height, total)
+            if not np.any(mask):
+                raise RuntimeError("No stable watermark candidate detected.")
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(
+                (mask > 0).astype(np.uint8), connectivity=8
+            )
+            boxes = []
+            for idx in range(1, count):
+                x, y, w, h, area = [int(v) for v in stats[idx]]
+                if area >= 12:
+                    boxes.append((x, y, w, h))
+            # A small preview image is shown with red boxes around candidates.
+            preview = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            Clock.schedule_once(
+                lambda dt: self._show_video_preview(preview, boxes), 0
+            )
+            self.video_mask = mask
+            self.video_preview_frame = frame
+            self.video_boxes = boxes
+            self.set_status(
+                f"Detected {len(boxes)} watermark candidate region(s). "
+                "Red boxes show the areas to be cleaned. Tap AUTO CLEAN VIDEO to remove."
+            )
+        except Exception as e:
+            self.set_status(f"Preview error: {e}")
+        finally:
+            if cap is not None:
+                cap.release()
+            self.video_detecting = False
+
+    def _show_video_preview(self, preview, boxes):
+        self.root.ids.video_preview.set_preview(preview, boxes)
 
     def start_auto_video(self):
         if self.processing:
@@ -912,8 +1019,9 @@ class SmartInpainting(App):
                 out = None
 
             # Finalize the MP4 before any Gallery read/copy operation.
-            out.release()
-            out = None
+            if out is not None:
+                out.release()
+                out = None
             cap.release()
             cap = None
 
