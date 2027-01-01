@@ -736,6 +736,9 @@ class SmartInpainting(App):
                 )
 
             flag = cv2.INPAINT_NS if self.method == "ns" else cv2.INPAINT_TELEA
+            # Corner detection seeks through sample frames; resume after the first frame.
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 1)
+
             # Process the already-decoded first frame, then continue from frame 2.
             done = 0
             frame = first_frame
