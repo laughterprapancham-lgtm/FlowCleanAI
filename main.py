@@ -133,20 +133,24 @@ class PaintArea(Widget):
         )
 
     def mark(self, pts, size):
-        if not pts:
+        if not pts or self.app.image is None:
             return
+        image_w, image_h = self.app.image.size
+        scale = min(self.width / image_w, self.height / image_h)
+        draw_w, draw_h = image_w * scale, image_h * scale
+        left = self.x + (self.width - draw_w) / 2
+        bottom = self.y + (self.height - draw_h) / 2
+        screen_points = [(left + x * scale, bottom + (image_h - y) * scale) for x, y in pts]
+        screen_size = max(2, float(size) * scale)
         with self.canvas:
-            Color(1, .2, .2, .7)
-            if len(pts) == 1:
-                x, y = pts[0]
-                Ellipse(pos=(x - size / 2, y - size / 2), size=(size, size))
+            Color(1, .2, .2, .75)
+            if len(screen_points) == 1:
+                x, y = screen_points[0]
+                Ellipse(pos=(x - screen_size / 2, y - screen_size / 2),
+                        size=(screen_size, screen_size))
             else:
-                Line(
-                    points=[v for p in pts for v in p],
-                    width=max(1, size / 2),
-                    cap="round",
-                    joint="round",
-                )
+                Line(points=[v for p in screen_points for v in p],
+                     width=max(1, screen_size), cap="round", joint="round")
 
 
 class SmartInpainting(App):
@@ -281,14 +285,16 @@ class SmartInpainting(App):
         im.save(buf, format="PNG")
         buf.seek(0)
         self.root.ids.paint.canvas.before.clear()
-        with self.root.ids.paint.canvas.before:
+        area = self.root.ids.paint
+        image_w, image_h = im.size
+        scale = min(area.width / image_w, area.height / image_h)
+        draw_w, draw_h = image_w * scale, image_h * scale
+        draw_pos = (area.x + (area.width - draw_w) / 2,
+                    area.y + (area.height - draw_h) / 2)
+        with area.canvas.before:
             Color(1, 1, 1, 1)
             tex = CoreImage(buf, ext="png").texture
-            Rectangle(
-                texture=tex,
-                pos=self.root.ids.paint.pos,
-                size=self.root.ids.paint.size,
-            )
+            Rectangle(texture=tex, pos=draw_pos, size=(draw_w, draw_h))
 
     def repair(self):
         if self.image is None:
