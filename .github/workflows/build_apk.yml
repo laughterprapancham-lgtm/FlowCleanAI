@@ -81,7 +81,7 @@ jobs:
             "platform-tools" \
             "platforms;android-32" \
             "build-tools;33.0.2" \
-            "ndk;28.2.13676358"
+            "ndk;25.1.8937393"
 
       - name: Clean previous Android build
         run: |
