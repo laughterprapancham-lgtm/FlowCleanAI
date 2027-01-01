@@ -584,6 +584,7 @@ class SmartInpainting(App):
         MediaVideo = autoclass("android.provider.MediaStore$Video$Media")
         FileInputStream = autoclass("java.io.FileInputStream")
         Channels = autoclass("java.nio.channels.Channels")
+        ByteBuffer = autoclass("java.nio.ByteBuffer")
 
         resolver = PythonActivity.mActivity.getContentResolver()
         values = ContentValues()
@@ -608,15 +609,19 @@ class SmartInpainting(App):
                 raise RuntimeError("MediaStore output stream unavailable")
             source_channel = Channels.newChannel(input_stream)
             target_channel = Channels.newChannel(output_stream)
-
+            buffer = ByteBuffer.allocate(65536)
             copied = 0
+
             while True:
-                transferred = target_channel.transferFrom(
-                    source_channel, copied, 8 * 1024 * 1024
-                )
-                if transferred <= 0:
+                count = source_channel.read(buffer)
+                if count == -1:
                     break
-                copied += int(transferred)
+                if count == 0:
+                    continue
+                buffer.flip()
+                while buffer.hasRemaining():
+                    copied += int(target_channel.write(buffer))
+                buffer.clear()
 
             if copied <= 0:
                 raise RuntimeError("Gallery export copied 0 bytes")
