@@ -48,18 +48,39 @@ FLOWCLEAN AI
 </h1>
     <div class="card">
     <h2>Image & Video Inspector</h2>
-    <form action="/inspect" method="post" enctype="multipart/form-data">
-    <input type="file" name="media" accept="image/*,video/*" required>
-    <br><button type="submit">UPLOAD & INSPECT</button>
+    <form id="inspectForm" action="/inspect" method="post" enctype="multipart/form-data">
+    <input id="mediaInput" type="file" name="media" accept="image/*,video/*" required>
+    <br><button id="inspectBtn" type="submit">UPLOAD & INSPECT</button>
     </form>
-    <p>Inspect your authorized media files and view technical details.</p>
+    <div id="uploadStatus" role="status" aria-live="polite" style="margin-top:12px;display:none">
+      <p id="statusText">Preparing upload…</p>
+      <progress id="uploadProgress" value="0" max="100" style="width:100%;height:18px"></progress>
+    </div>
+    <p>Fast technical inspection for your own media. Upload progress appears immediately; analysis starts after upload completes.</p>
     <hr><h3>Video Frame Inspector</h3>
     <form action="/frames" method="post" enctype="multipart/form-data">
     <input type="file" name="media" accept="video/*" required><br>
     <label>Frames to extract (2–12):</label><br>
     <input type="number" name="count" value="6" min="2" max="12"><br>
     <button type="submit">EXTRACT VIDEO FRAMES</button></form>
-    </div><script>if("serviceWorker" in navigator){window.addEventListener("load",()=>navigator.serviceWorker.register("/sw.js").catch(console.error));}</script></body></html>
+    </div><script>
+    const form=document.getElementById("inspectForm");
+    form.addEventListener("submit",function(e){
+      e.preventDefault();
+      const input=document.getElementById("mediaInput");
+      if(!input.files.length)return;
+      const file=input.files[0],data=new FormData(form),xhr=new XMLHttpRequest();
+      const panel=document.getElementById("uploadStatus"),bar=document.getElementById("uploadProgress"),label=document.getElementById("statusText"),btn=document.getElementById("inspectBtn");
+      panel.style.display="block";bar.value=0;label.textContent="Uploading "+file.name+"…";btn.disabled=true;btn.textContent="UPLOADING…";
+      xhr.open("POST","/inspect",true);
+      xhr.upload.onprogress=function(ev){if(ev.lengthComputable){const p=Math.round(ev.loaded/ev.total*100);bar.value=p;label.textContent="Uploading: "+p+"% ("+(ev.loaded/1048576).toFixed(1)+" / "+(ev.total/1048576).toFixed(1)+" MB)";}};
+      xhr.upload.onload=function(){label.textContent="Upload complete. Inspecting media…";};
+      xhr.onload=function(){if(xhr.status>=200&&xhr.status<300){document.open();document.write(xhr.responseText);document.close();}else{label.textContent="Upload/inspection failed ("+xhr.status+"). Please retry.";btn.disabled=false;btn.textContent="UPLOAD & INSPECT";}};
+      xhr.onerror=function(){label.textContent="Network error. Check connection and retry.";btn.disabled=false;btn.textContent="UPLOAD & INSPECT";};
+      xhr.send(data);
+    });
+    if("serviceWorker" in navigator){window.addEventListener("load",()=>navigator.serviceWorker.register("/sw.js").catch(console.error));}
+    </script></body></html>
     """
 
 @app.post("/inspect", response_class=HTMLResponse)
