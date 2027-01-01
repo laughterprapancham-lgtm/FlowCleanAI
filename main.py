@@ -127,9 +127,11 @@ class PaintArea(Widget):
         dw, dh = w * scale, h * scale
         left = self.x + (self.width - dw) / 2
         bottom = self.y + (self.height - dh) / 2
+        image_x = (pos[0] - left) / scale
+        image_y = h - ((pos[1] - bottom) / scale)
         return (
-            max(0, min(w - 1, int((pos[0] - left) / scale))),
-            max(0, min(h - 1, int((self.height - (pos[1] - bottom)) / scale))),
+            max(0, min(w - 1, int(image_x))),
+            max(0, min(h - 1, int(image_y))),
         )
 
     def mark(self, pts, size):
