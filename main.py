@@ -274,11 +274,7 @@ class SmartInpainting(App):
             self.status = "Run Smart Repair first."
             return
         try:
-            folder = (
-                Path("/storage/emulated/0/Pictures/FlowCleanAI")
-                if platform == "android"
-                else Path(self.user_data_dir) / "exports"
-            )
+            folder = Path(self.user_data_dir) / "exports"
             folder.mkdir(parents=True, exist_ok=True)
             dest = folder / (Path(self.path).stem + "_repaired.png")
             self.fixed.save(dest, "PNG")
@@ -405,7 +401,7 @@ class SmartInpainting(App):
                 raise FileNotFoundError(source_uri)
             return source_uri
 
-        from jnius import autoclass, jarray
+        from jnius import autoclass
 
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
         OpenableColumns = autoclass(
@@ -447,17 +443,22 @@ class SmartInpainting(App):
         if input_stream is None:
             raise RuntimeError("Android could not open the selected video URI")
 
-        buffer = jarray.array([0] * 8192, "b")
+        Byte = autoclass("java.lang.Byte")
+        JavaArray = autoclass("java.lang.reflect.Array")
+        FileOutputStream = autoclass("java.io.FileOutputStream")
+        buffer = JavaArray.newInstance(Byte.TYPE, 65536)
+        fos = None
         try:
-            with open(temporary, "wb") as output:
-                while True:
-                    count = input_stream.read(buffer)
-                    if count == -1:
-                        break
-                    output.write(
-                        bytes((int(buffer[i]) & 255) for i in range(count))
-                    )
+            fos = FileOutputStream(str(temporary))
+            while True:
+                count = input_stream.read(buffer)
+                if count == -1:
+                    break
+                fos.write(buffer, 0, count)
+            fos.flush()
         finally:
+            if fos is not None:
+                fos.close()
             input_stream.close()
 
         if not temporary.exists() or temporary.stat().st_size == 0:
@@ -540,7 +541,7 @@ class SmartInpainting(App):
 
             mask = self._detect_corner_mask(cap, width, height, total)
             if not np.any(mask):
-                self.set_status("No static bright corner region detected.")
+                self.set_status("No bright corner mark detected. Try another video.")
                 return
 
             folder = Path(self.user_data_dir) / "exports"
@@ -569,9 +570,13 @@ class SmartInpainting(App):
                 done += 1
 
                 if done == 1 or done % 5 == 0 or (total and done == total):
-                    self.set_status(
-                        f"Processing frame {done}/{total if total else '?'}..."
-                    )
+                    if total > 0:
+                        percent = min(100, int(done * 100 / total))
+                        self.set_status(
+                            f"Cleaning: {percent}% (frame {done}/{total})..."
+                        )
+                    else:
+                        self.set_status(f"Cleaning: frame {done}...")
 
             if done == 0:
                 raise RuntimeError("No video frames could be decoded")
