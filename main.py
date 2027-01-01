@@ -923,14 +923,13 @@ class SmartInpainting(App):
 
     def _detect_corner_mask(self, cap, width, height, total_frames):
         """
-        Detect a persistent bright logo/watermark anywhere in the frame.
-        Corner regions are checked with a slightly more sensitive threshold,
-        then small stable connected components across the full frame are kept.
+        Detect persistent, bright, compact overlay candidates across sampled
+        frames. Full-frame scan; classical CV only, so not guaranteed to identify
+        every watermark or distinguish all static scene details.
         """
-        sample_count = min(24, max(1, total_frames if total_frames > 0 else 12))
+        sample_count = min(32, max(8, total_frames if total_frames > 0 else 16))
         if total_frames > 0:
-            indices = np.linspace(0, max(0, total_frames - 1),
-                                  sample_count, dtype=int)
+            indices = np.linspace(0, max(0, total_frames - 1), sample_count, dtype=int)
         else:
             indices = np.arange(sample_count, dtype=int)
 
@@ -941,67 +940,55 @@ class SmartInpainting(App):
             if not ok or frame is None:
                 continue
             if frame.shape[1] != width or frame.shape[0] != height:
-                frame = cv2.resize(frame, (width, height),
-                                   interpolation=cv2.INTER_AREA)
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            samples.append(gray.astype(np.float32))
+                frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
+            # Reduce detector memory on high-resolution video.
+            scale = min(1.0, 960.0 / max(width, height))
+            if scale < 1.0:
+                frame = cv2.resize(frame, (max(1, int(width*scale)), max(1, int(height*scale))), interpolation=cv2.INTER_AREA)
+            samples.append(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
 
-        if len(samples) < 2:
+        if len(samples) < 3:
             return np.zeros((height, width), np.uint8)
 
-        stack = np.stack(samples, axis=0)
+        stack = np.stack(samples, axis=0).astype(np.float32)
         mean_val = np.mean(stack, axis=0)
         std_val = np.std(stack, axis=0)
-
-        # Stable bright pixels anywhere in the image. The lower variance
-        # requirement rejects moving highlights and most scene content.
-        stable = (mean_val >= 178) & (std_val <= 20)
-        # A little extra sensitivity in the four corner zones, where
-        # channel logos/watermarks are commonly placed.
-        corner = np.zeros((height, width), dtype=bool)
-        y_band = max(1, int(height * 0.28))
-        x_band = max(1, int(width * 0.28))
-        corner[:y_band, :x_band] = True
-        corner[:y_band, width-x_band:] = True
-        corner[height-y_band:, :x_band] = True
-        corner[height-y_band:, width-x_band:] = True
-        stable |= corner & (mean_val >= 155) & (std_val <= 28)
+        median_val = np.median(stack, axis=0).astype(np.uint8)
+        # Stable bright pixels are a useful overlay cue, but restrict candidates
+        # to small glyph-like components with local edge structure.
+        stable = (mean_val >= 168) & (std_val <= 18)
+        blur = cv2.GaussianBlur(median_val, (0, 0), 2.0)
+        detail = cv2.absdiff(median_val, blur)
+        detail_mask = cv2.inRange(detail, 2, 65) > 0
+        stable &= detail_mask
 
         raw = stable.astype(np.uint8) * 255
-        # Group nearby glyphs into complete multi-part watermark regions.
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 7))
-        raw = cv2.morphologyEx(raw, cv2.MORPH_CLOSE, kernel, iterations=2)
-
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(
-            raw, connectivity=8
+        raw = cv2.morphologyEx(
+            raw, cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (7, 3)), iterations=2
         )
-        full_mask = np.zeros((height, width), np.uint8)
-        frame_area = float(width * height)
-        min_area = max(8, int(frame_area * 0.000015))
-        max_area = int(frame_area * 0.025)
-
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(raw, 8)
+        small_h, small_w = raw.shape[:2]
+        small_mask = np.zeros((small_h, small_w), np.uint8)
+        frame_area = float(small_w * small_h)
+        min_area = max(8, int(frame_area * 0.000012))
+        max_area = int(frame_area * 0.03)
         for label in range(1, count):
-            x, y, w, h, area = [int(v) for v in stats[label]]
-            if area < min_area or area > max_area:
-                continue
-            if w < 2 or h < 2:
-                continue
-            # Exclude long static borders/subtitles; watermark components are
-            # normally compact. Permit moderately wide wordmarks.
-            aspect = float(w) / max(1.0, float(h))
-            if aspect > 12.0 or aspect < 0.08:
-                continue
-            component = (labels[y:y+h, x:x+w] == label).astype(np.uint8) * 255
-            full_mask[y:y+h, x:x+w] = cv2.bitwise_or(
-                full_mask[y:y+h, x:x+w], component
-            )
+            x, y, rw, rh, area = [int(v) for v in stats[label]]
+            aspect = rw / max(1.0, float(rh))
+            if min_area <= area <= max_area and rw >= 2 and rh >= 2 and 0.07 <= aspect <= 18.0:
+                small_mask[labels == label] = 255
 
-        if not np.any(full_mask):
-            return full_mask
+        if not np.any(small_mask):
+            return np.zeros((height, width), np.uint8)
 
-        # Expand slightly to cover anti-aliased edges around the detected mark.
-        expand = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-        full_mask = cv2.dilate(full_mask, expand, iterations=2)
+        if small_mask.shape[1] != width or small_mask.shape[0] != height:
+            full_mask = cv2.resize(small_mask, (width, height), interpolation=cv2.INTER_NEAREST)
+        else:
+            full_mask = small_mask
+        full_mask = cv2.dilate(
+            full_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=2
+        )
         return full_mask
 
     def _export_video_to_gallery(self, source_path, display_name):
@@ -1124,14 +1111,16 @@ class SmartInpainting(App):
             output_done = False
             while not output_done:
                 if not input_done:
-                    ok, frame = next_frame()
                     input_index = codec.dequeueInputBuffer(10000)
                     if input_index >= 0:
                         input_buffer = codec.getInputBuffer(input_index)
                         input_buffer.clear()
+                        ok, frame = next_frame()
                         if ok and frame is not None:
                             yuv = cv2.cvtColor(frame, cv2.COLOR_BGR2YUV_I420)
                             raw = yuv.tobytes()
+                            if len(raw) > input_buffer.capacity():
+                                raise RuntimeError("Encoded frame exceeds Android codec input buffer capacity.")
                             signed = [v if v < 128 else v - 256 for v in raw]
                             input_buffer.put(jarray('b', signed))
                             pts = int(frame_count * 1000000.0 / max(1.0, float(fps)))
