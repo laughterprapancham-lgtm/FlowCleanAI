@@ -667,10 +667,17 @@ class SmartInpainting(App):
             if not os.path.isfile(video_file):
                 raise FileNotFoundError(video_file)
 
+            video_size = os.path.getsize(video_file)
+            if video_size <= 0:
+                raise RuntimeError("Copied video is empty (0 bytes). Select it again.")
+            size_mb = video_size / (1024.0 * 1024.0)
+            self.set_status(f"Checking video ({size_mb:.1f} MB)...")
+
             cap = cv2.VideoCapture(video_file)
             if not cap.isOpened():
                 raise RuntimeError(
-                    "OpenCV could not decode this video. Try an MP4/H.264 file."
+                    f"OpenCV cannot decode copied video ({size_mb:.1f} MB). "
+                    "The file was copied but its codec/container may be unsupported."
                 )
 
             width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
