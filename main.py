@@ -1216,8 +1216,20 @@ class SmartInpainting(App):
 
             mask = self._detect_corner_mask(cap, width, height, total)
             if not np.any(mask):
-                self.set_status("No bright corner mark detected. Try another video.")
+                self.set_status("No reliable persistent watermark candidate found in sampled frames.")
                 return
+
+            # Show the user what the automatic detector is about to remove.
+            n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+            preview_boxes = []
+            for label in range(1, n_labels):
+                bx, by, bw, bh, area = [int(v) for v in stats[label]]
+                if area >= max(12, int(width * height * 0.00001)):
+                    preview_boxes.append((bx, by, bw, bh))
+            preview = Image.fromarray(cv2.cvtColor(first_frame, cv2.COLOR_BGR2RGB))
+            Clock.schedule_once(
+                lambda dt, im=preview, boxes=preview_boxes: self._show_video_preview(im, boxes), 0
+            )
 
             folder = Path(self.user_data_dir) / "exports"
             folder.mkdir(parents=True, exist_ok=True)
