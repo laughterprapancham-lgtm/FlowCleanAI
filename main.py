@@ -16,136 +16,209 @@ from kivy.utils import platform
 from plyer import filechooser
 
 KV = r"""
+#:import dp kivy.metrics.dp
 BoxLayout:
     orientation: "vertical"
-    padding: "8dp"
-    spacing: "5dp"
+    padding: dp(16)
+    spacing: dp(12)
     canvas.before:
         Color:
-            rgba: (.05, .06, .1, 1)
+            rgba: (0.035, 0.045, 0.065, 1)
         Rectangle:
             pos: self.pos
             size: self.size
-    Label:
-        text: "FLOWCLEAN AI — IMAGE & VIDEO"
+
+    BoxLayout:
         size_hint_y: None
-        height: "36dp"
-        color: (.7, .6, 1, 1)
+        height: dp(58)
+        spacing: dp(10)
+        BoxLayout:
+            orientation: "vertical"
+            spacing: dp(1)
+            Label:
+                text: "FLOWCLEAN"
+                color: (0.36, 0.78, 1, 1)
+                bold: True
+                font_size: "22sp"
+                halign: "left"
+                valign: "middle"
+                text_size: self.size
+            Label:
+                text: "WATERMARK CLEANER"
+                color: (.57, .63, .72, 1)
+                font_size: "10sp"
+                halign: "left"
+                valign: "top"
+                text_size: self.size
+        Label:
+            text: "AI"
+            size_hint_x: None
+            width: dp(42)
+            color: (0.55, .88, .74, 1)
+            bold: True
+            font_size: "17sp"
+
+    Label:
+        text: "Remove unwanted marks from your media"
+        size_hint_y: None
+        height: dp(28)
+        color: (.88, .91, .96, 1)
+        font_size: "17sp"
         bold: True
+        halign: "left"
+        text_size: self.size
+
     BoxLayout:
         size_hint_y: None
-        height: "44dp"
-        spacing: "5dp"
+        height: dp(52)
+        spacing: dp(10)
         Button:
-            text: "CHOOSE IMAGE"
+            text: "＋  IMAGE"
             on_release: app.pick()
+            background_normal: ""
+            background_color: (.12, .27, .39, 1)
+            color: (.82, .92, 1, 1)
+            bold: True
         Button:
-            text: "CHOOSE VIDEO"
-            background_color: (.2, .55, .9, 1)
+            text: "▶  VIDEO"
             on_release: app.pick_video()
-    PaintArea:
-        id: paint
-        size_hint_y: 1
-    VideoPreview:
-        id: video_preview
-        size_hint_y: None
-        height: "74dp"
+            background_normal: ""
+            background_color: (.12, .27, .39, 1)
+            color: (.82, .92, 1, 1)
+            bold: True
+
     BoxLayout:
-        size_hint_y: None
-        height: "42dp"
-        spacing: "5dp"
-        Button:
-            text: "AUTO SCAN IMAGE"
-            on_release: app.scan_image()
-        Button:
-            text: "AUTO SCAN VIDEO"
-            on_release: app.preview_video_mark()
+        orientation: "vertical"
+        padding: dp(8)
+        spacing: dp(5)
+        canvas.before:
+            Color:
+                rgba: (.075, .09, .12, 1)
+            RoundedRectangle:
+                pos: self.pos
+                size: self.size
+                radius: [dp(18)]
+        PaintArea:
+            id: paint
+            size_hint_y: 1
+        Label:
+            text: "IMAGE PREVIEW"
+            size_hint_y: None
+            height: dp(20)
+            color: (.54, .63, .72, 1)
+            font_size: "10sp"
+            bold: True
+
     BoxLayout:
+        orientation: "vertical"
         size_hint_y: None
-        height: "42dp"
-        Button:
-            text: "SAY REMOVE"
-            on_release: app.listen_remove_command()
-    BoxLayout:
+        height: dp(94)
+        padding: dp(10)
+        spacing: dp(4)
+        canvas.before:
+            Color:
+                rgba: (.075, .09, .12, 1)
+            RoundedRectangle:
+                pos: self.pos
+                size: self.size
+                radius: [dp(14)]
+        Label:
+            text: "VIDEO DETECTION PREVIEW"
+            size_hint_y: None
+            height: dp(17)
+            color: (.54, .63, .72, 1)
+            font_size: "10sp"
+            bold: True
+        VideoPreview:
+            id: video_preview
+
+    GridLayout:
+        cols: 2
         size_hint_y: None
-        height: "46dp"
-        spacing: "5dp"
+        height: dp(104)
+        spacing: dp(10)
         Button:
-            text: "AUTO CLEAN IMAGE"
+            text: "REMOVE FROM IMAGE"
             on_release: app.auto_clean_image()
+            background_normal: ""
+            background_color: (.12, .53, .78, 1)
+            color: (1, 1, 1, 1)
+            bold: True
         Button:
-            text: "AUTO CLEAN VIDEO"
-            background_color: (.2, .75, .45, 1)
+            text: "REMOVE FROM VIDEO"
             on_release: app.start_auto_video()
-    Button:
-        text: "SAVE REPAIRED PNG"
+            background_normal: ""
+            background_color: (.12, .58, .40, 1)
+            color: (1, 1, 1, 1)
+            bold: True
+        Button:
+            text: "VOICE COMMAND"
+            on_release: app.listen_remove_command()
+            background_normal: ""
+            background_color: (.13, .16, .21, 1)
+            color: (.83, .88, .94, 1)
+        Button:
+            text: "SAVE CLEAN IMAGE"
+            on_release: app.save()
+            background_normal: ""
+            background_color: (.13, .16, .21, 1)
+            color: (.83, .88, .94, 1)
+
+    BoxLayout:
+        orientation: "vertical"
         size_hint_y: None
-        height: "44dp"
-        on_release: app.save()
+        height: dp(72)
+        padding: dp(12)
+        spacing: dp(4)
+        canvas.before:
+            Color:
+                rgba: (.075, .09, .12, 1)
+            RoundedRectangle:
+                pos: self.pos
+                size: self.size
+                radius: [dp(12)]
+        Label:
+            text: "STATUS"
+            size_hint_y: None
+            height: dp(16)
+            color: (.47, .72, .91, 1)
+            font_size: "10sp"
+            bold: True
+            halign: "left"
+            text_size: self.size
+        Label:
+            text: app.status
+            color: (.88, .91, .95, 1)
+            font_size: "12sp"
+            text_size: self.width, None
+            halign: "left"
+            valign: "middle"
+
     Label:
-        text: app.status
+        text: "Tip: use media you own or have permission to edit."
         size_hint_y: None
-        height: "46dp"
-        color: (.7, .95, .75, 1)
-        text_size: self.width, None
-        halign: "center"
-        valign: "middle"
+        height: dp(18)
+        color: (.42, .48, .56, 1)
+        font_size: "9sp"
 """
 
 
+
 class PaintArea(Widget):
-    def on_touch_down(self, t):
-        if self.collide_point(*t.pos) and self.app and self.app.image is not None:
-            t.grab(self)
-            self.app.start(self.map(t.pos))
-            return True
-        return super().on_touch_down(t)
+    """Read-only media preview. No accidental brush painting or manual masking."""
+    def on_touch_down(self, touch):
+        return super().on_touch_down(touch)
 
-    def on_touch_move(self, t):
-        if t.grab_current is self:
-            self.app.move(self.map(t.pos))
-            return True
-        return super().on_touch_move(t)
+    def on_touch_move(self, touch):
+        return super().on_touch_move(touch)
 
-    def on_touch_up(self, t):
-        if t.grab_current is self:
-            t.ungrab(self)
-            self.app.finish()
-            return True
-        return super().on_touch_up(t)
-
-    def map(self, pos):
-        w, h = self.app.image.size
-        scale = min(self.width / w, self.height / h)
-        dw, dh = w * scale, h * scale
-        left = self.x + (self.width - dw) / 2
-        bottom = self.y + (self.height - dh) / 2
-        image_x = (pos[0] - left) / scale
-        image_y = h - ((pos[1] - bottom) / scale)
-        return (
-            max(0, min(w - 1, int(image_x))),
-            max(0, min(h - 1, int(image_y))),
-        )
+    def on_touch_up(self, touch):
+        return super().on_touch_up(touch)
 
     def mark(self, pts, size):
-        if not pts or self.app.image is None:
-            return
-        image_w, image_h = self.app.image.size
-        scale = min(self.width / image_w, self.height / image_h)
-        draw_w, draw_h = image_w * scale, image_h * scale
-        left = self.x + (self.width - draw_w) / 2
-        bottom = self.y + (self.height - draw_h) / 2
-        screen_points = [(left + x * scale, bottom + (image_h - y) * scale) for x, y in pts]
-        screen_size = max(2, float(size) * scale)
-        with self.canvas:
-            Color(1, .2, .2, .75)
-            if len(screen_points) == 1:
-                x, y = screen_points[0]
-                Ellipse(pos=(x - screen_size / 2, y - screen_size / 2),
-                        size=(screen_size, screen_size))
-            else:
-                Line(points=[v for p in screen_points for v in p],
-                     width=max(1, screen_size), cap="round", joint="round")
+        # Detection overlays are rendered by the preview layer.
+        return
+
 
 
 class VideoPreview(Widget):
