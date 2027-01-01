@@ -79,6 +79,12 @@ BoxLayout:
             on_release: app.clear()
     BoxLayout:
         size_hint_y: None
+        height: "42dp"
+        Button:
+            text: "SAY REMOVE"
+            on_release: app.listen_remove_command()
+    BoxLayout:
+        size_hint_y: None
         height: "46dp"
         spacing: "5dp"
         Button:
@@ -212,6 +218,7 @@ class SmartInpainting(App):
     video_name = None
     video_importing = False
     video_request_code = 49281
+    voice_request_code = 49282
     processing = False
     picker_bound = False
     image_request_code = 49280
@@ -406,6 +413,9 @@ class SmartInpainting(App):
             )
 
     def _on_picker_result(self, request_code, result_code, intent):
+        if request_code == self.voice_request_code:
+            self._handle_voice_result(result_code, intent)
+            return
         if request_code not in (self.image_request_code, self.video_request_code):
             return
         try:
@@ -425,6 +435,55 @@ class SmartInpainting(App):
                 self.video_selected(uri_text)
         except Exception as e:
             self.set_status(f"File selection error: {e}")
+
+    def listen_remove_command(self):
+        if self.processing or self.video_importing:
+            self.status = "Please wait until the current task finishes."
+            return
+        if not self.video_path:
+            self.status = "Choose a video first, then say REMOVE or हटाओ."
+            return
+        if platform != "android":
+            self.status = "Voice command is available on Android. Say REMOVE or हटाओ."
+            return
+        try:
+            from jnius import autoclass
+            Intent = autoclass("android.content.Intent")
+            RecognizerIntent = autoclass("android.speech.RecognizerIntent")
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                            RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+            intent.putExtra(RecognizerIntent.EXTRA_PROMPT,
+                            "Say REMOVE or हटाओ to clean the detected watermark")
+            PythonActivity.mActivity.startActivityForResult(
+                intent, self.voice_request_code
+            )
+            self.status = "Listening... say REMOVE or हटाओ."
+        except Exception as e:
+            self.status = f"Voice recognition unavailable: {e}"
+
+    def _handle_voice_result(self, result_code, intent):
+        try:
+            from jnius import autoclass
+            Activity = autoclass("android.app.Activity")
+            if result_code != Activity.RESULT_OK or intent is None:
+                self.status = "Voice command cancelled."
+                return
+            results = intent.getStringArrayListExtra("android.speech.extra.RESULTS")
+            if results is None or results.size() == 0:
+                self.status = "No voice command detected. Try again."
+                return
+            spoken = str(results.get(0)).lower()
+            if any(word in spoken for word in
+                   ("remove", "clean", "erase", "हटाओ", "हटा", "मिटाओ", "मिटा")):
+                self.status = f"Voice command received: {spoken}. Cleaning..."
+                self.start_auto_video()
+            else:
+                self.status = f"Command not recognized: {spoken}. Say REMOVE or हटाओ."
+        except Exception as e:
+            self.status = f"Voice command error: {e}"
 
     def video_selected(self, files):
         """Accept either Plyer's list result or a single Android content URI."""
