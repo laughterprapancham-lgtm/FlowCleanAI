@@ -419,6 +419,100 @@ class SmartInpainting(App):
                         width=2.0,
                     )
 
+    @staticmethod
+    def _candidate_regions(gray, color_bgr=None, corner_bias=True):
+        """
+        Conservative full-frame overlay candidate detector.
+        This is a classical CV heuristic, not semantic AI: it favours compact,
+        bright/contrasting, low-texture marks and can miss dark/transparent logos.
+        """
+        h, w = gray.shape[:2]
+        scale = min(1.0, 1400.0 / max(h, w))
+        if scale < 1.0:
+            sw, sh = max(1, int(w * scale)), max(1, int(h * scale))
+            work = cv2.resize(gray, (sw, sh), interpolation=cv2.INTER_AREA)
+            color_work = cv2.resize(color_bgr, (sw, sh), interpolation=cv2.INTER_AREA) if color_bgr is not None else None
+        else:
+            work = gray
+            color_work = color_bgr
+
+        blur = cv2.GaussianBlur(work, (0, 0), 2.0)
+        local_detail = cv2.absdiff(work, blur)
+        # Candidate families: bright glyphs, locally contrasted glyphs, and
+        # bright/saturated coloured logo pixels.
+        bright = cv2.inRange(work, 178, 255)
+        contrast = cv2.inRange(local_detail, 10, 90)
+        low_texture = cv2.inRange(local_detail, 0, 42)
+        candidate = cv2.bitwise_and(bright, low_texture)
+        candidate = cv2.bitwise_or(candidate, cv2.bitwise_and(bright, contrast))
+        if color_work is not None:
+            hsv = cv2.cvtColor(color_work, cv2.COLOR_BGR2HSV)
+            coloured = cv2.inRange(hsv, np.array([0, 75, 150], np.uint8),
+                                   np.array([179, 255, 255], np.uint8))
+            candidate = cv2.bitwise_or(candidate, cv2.bitwise_and(coloured, low_texture))
+
+        # Search the whole frame. Corners get a small sensitivity boost, not
+        # an exclusive search region.
+        if corner_bias:
+            bias = np.zeros(candidate.shape, np.uint8)
+            hh, ww = candidate.shape
+            bh, bw = max(1, int(hh * .28)), max(1, int(ww * .28))
+            bias[:bh, :bw] = 1
+            bias[:bh, ww-bw:] = 1
+            bias[hh-bh:, :bw] = 1
+            bias[hh-bh:, ww-bw:] = 1
+            boosted = cv2.bitwise_and(candidate, bias * 255)
+            candidate = cv2.bitwise_or(candidate, boosted)
+
+        close_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 3))
+        candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE, close_kernel, iterations=2)
+        candidate = cv2.dilate(candidate, np.ones((3, 3), np.uint8), iterations=1)
+
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(candidate, 8)
+        regions = []
+        area_total = float(work.shape[0] * work.shape[1])
+        min_area = max(10, int(area_total * 0.000015))
+        max_area = int(area_total * 0.035)
+        for idx in range(1, count):
+            x, y, rw, rh, area = [int(v) for v in stats[idx]]
+            if not (min_area <= area <= max_area and rw >= 4 and rh >= 3):
+                continue
+            aspect = rw / max(1.0, float(rh))
+            if aspect > 18.0 or aspect < 0.06:
+                continue
+            # Reject huge flat bright surfaces; retain compact text/logo-like
+            # components with a modest amount of edge structure.
+            component = (labels[y:y+rh, x:x+rw] == idx).astype(np.uint8) * 255
+            edge_density = float(np.count_nonzero(component)) / max(1, rw * rh)
+            if edge_density > 0.92:
+                continue
+            pad_x, pad_y = max(3, int(rw * .12)), max(3, int(rh * .20))
+            x0, y0 = max(0, x-pad_x), max(0, y-pad_y)
+            x1, y1 = min(work.shape[1], x+rw+pad_x), min(work.shape[0], y+rh+pad_y)
+            regions.append((x0, y0, x1-x0, y1-y0))
+
+        # Merge nearby components into a single wordmark/logo region.
+        merged = []
+        for x, y, rw, rh in sorted(regions, key=lambda q: (q[1], q[0])):
+            found = None
+            for i, (mx, my, mw, mh) in enumerate(merged):
+                if x <= mx+mw+max(8, int(mw*.12)) and x+rw >= mx-max(8, int(mw*.12)) and y <= my+mh+max(8, int(mh*.7)) and y+rh >= my-max(8, int(mh*.7)):
+                    found = i
+                    break
+            if found is None:
+                merged.append((x, y, rw, rh))
+            else:
+                mx, my, mw, mh = merged[found]
+                nx, ny = min(mx, x), min(my, y)
+                merged[found] = (nx, ny, max(mx+mw, x+rw)-nx, max(my+mh, y+rh)-ny)
+
+        if scale < 1.0:
+            inv = 1.0 / scale
+            merged = [(max(0, int(x*inv)), max(0, int(y*inv)),
+                       min(w-int(x*inv), int(rw*inv)), min(h-int(y*inv), int(rh*inv)))
+                      for x, y, rw, rh in merged]
+        return merged
+
     def scan_image(self):
         if self.image is None:
             self.status = "Choose an image first."
@@ -427,42 +521,29 @@ class SmartInpainting(App):
             rgb = np.asarray(self.image)
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            local = cv2.GaussianBlur(gray, (5, 5), 0)
-            bright = cv2.inRange(local, 165, 255)
-            texture = cv2.absdiff(gray, local)
-            candidate = cv2.bitwise_and(bright, cv2.inRange(texture, 0, 24))
+            boxes = self._candidate_regions(gray, bgr, corner_bias=True)
             h, w = gray.shape[:2]
-            corner = np.zeros((h, w), np.uint8)
-            bh, bw = max(1, int(h * .30)), max(1, int(w * .30))
-            corner[:bh, :bw] = 255
-            corner[:bh, w-bw:] = 255
-            corner[h-bh:, :bw] = 255
-            corner[h-bh:, w-bw:] = 255
-            candidate = cv2.bitwise_and(candidate, corner)
-            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 5))
-            candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE, kernel, iterations=2)
-            candidate = cv2.dilate(candidate, np.ones((3, 3), np.uint8), iterations=1)
-            count, labels, stats, _ = cv2.connectedComponentsWithStats(candidate, 8)
             mask = np.zeros((h, w), np.uint8)
-            boxes = []
-            min_area = max(12, int(w * h * 0.00002))
-            max_area = int(w * h * 0.04)
-            for i in range(1, count):
-                x, y, bw2, bh2, area = [int(v) for v in stats[i]]
-                if min_area <= area <= max_area and bw2 >= 3 and bh2 >= 3:
-                    mask[labels == i] = 255
-                    boxes.append((x, y, bw2, bh2))
-            if not boxes:
-                self.image_scanned = False
-                self.status = "No clear watermark candidate found. Choose another image or check manually."
+            for x, y, bw, bh in boxes:
+                # Fill candidate boxes with a slightly inset rounded region;
+                # dilate to include antialiased watermark edges.
+                x0, y0 = max(0, x), max(0, y)
+                x1, y1 = min(w, x+bw), min(h, y+bh)
+                if x1 > x0 and y1 > y0:
+                    cv2.rectangle(mask, (x0, y0), (x1-1, y1-1), 255, -1)
+            if boxes:
+                mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), iterations=1)
+            self.mask = mask
+            self.image_boxes = boxes
+            self.image_scanned = bool(boxes and np.any(mask))
+            if not self.image_scanned:
+                self.status = "No reliable candidate found. This detector may miss dark or transparent marks."
                 self.root.ids.video_preview.set_preview(self.image, [])
                 return
-            self.mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=1)
-            self.image_boxes = boxes
-            self.image_scanned = True
             self.root.ids.video_preview.set_preview(self.image, boxes)
-            self.status = f"Scan complete: {len(boxes)} candidate mark area(s). Red boxes show detected areas. Tap REMOVE IMAGE MARKS."
+            self.status = f"{len(boxes)} possible watermark region(s) found. Review the red boxes before saving."
         except Exception as e:
+            self.image_scanned = False
             self.status = f"Image scan failed: {e}"
 
     def auto_clean_image(self):
