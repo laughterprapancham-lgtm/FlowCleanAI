@@ -530,6 +530,72 @@ class SmartInpainting(App):
         full_mask[y1:height, x1:width] = roi_mask
         return full_mask
 
+    def _export_video_to_gallery(self, source_path, display_name):
+        """Best-effort MediaStore export on Android 10+."""
+        if platform != "android":
+            return None
+
+        from jnius import autoclass
+        BuildVersion = autoclass("android.os.Build$VERSION")
+        if int(BuildVersion.SDK_INT) < 29:
+            return None
+
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        ContentValues = autoclass("android.content.ContentValues")
+        MediaVideo = autoclass("android.provider.MediaStore$Video$Media")
+        Byte = autoclass("java.lang.Byte")
+        JavaArray = autoclass("java.lang.reflect.Array")
+        FileInputStream = autoclass("java.io.FileInputStream")
+
+        resolver = PythonActivity.mActivity.getContentResolver()
+        values = ContentValues()
+        values.put("_display_name", str(display_name))
+        values.put("mime_type", "video/mp4")
+        values.put("relative_path", "Movies/FlowCleanAI")
+        values.put("is_pending", 1)
+
+        collection = MediaVideo.getContentUri("external")
+        item_uri = resolver.insert(collection, values)
+        if item_uri is None:
+            raise RuntimeError("MediaStore could not create Gallery entry")
+
+        input_stream = None
+        output_stream = None
+        try:
+            input_stream = FileInputStream(str(source_path))
+            output_stream = resolver.openOutputStream(item_uri, "w")
+            if output_stream is None:
+                raise RuntimeError("MediaStore output stream unavailable")
+            buffer = JavaArray.newInstance(Byte.TYPE, 65536)
+            while True:
+                count = input_stream.read(buffer)
+                if count == -1:
+                    break
+                output_stream.write(buffer, 0, count)
+            output_stream.flush()
+        except Exception:
+            try:
+                resolver.delete(item_uri, None, None)
+            except Exception:
+                pass
+            raise
+        finally:
+            if output_stream is not None:
+                try:
+                    output_stream.close()
+                except Exception:
+                    pass
+            if input_stream is not None:
+                try:
+                    input_stream.close()
+                except Exception:
+                    pass
+
+        ready = ContentValues()
+        ready.put("is_pending", 0)
+        resolver.update(item_uri, ready, None, None)
+        return str(item_uri.toString())
+
     def _process_video_worker(self):
         cap = None
         out = None
@@ -594,8 +660,26 @@ class SmartInpainting(App):
             if done == 0:
                 raise RuntimeError("No video frames could be decoded")
 
+            gallery_message = "Saved in app-private exports."
+            if platform == "android":
+                try:
+                    gallery_uri = self._export_video_to_gallery(dest, dest.name)
+                    if gallery_uri:
+                        gallery_message = "Also exported to Gallery: Movies/FlowCleanAI."
+                    else:
+                        gallery_message = (
+                            "Gallery export unavailable on this Android version; "
+                            "saved in app-private exports."
+                        )
+                except Exception as export_error:
+                    gallery_message = (
+                        "Gallery export failed; private copy is safe: "
+                        + str(export_error)
+                    )
+
             self.set_status(
-                f"Video saved (no audio): {dest.name}\nSaved in app exports."
+                f"Video saved (no audio): {dest.name}\n"
+                f"{gallery_message}\nPrivate file: {dest}"
             )
         except Exception as e:
             self.set_status(f"Video error: {e}")
