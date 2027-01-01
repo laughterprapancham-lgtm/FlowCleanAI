@@ -1,26 +1,36 @@
 from io import BytesIO
+import cv2, numpy as np
 from flask import Flask, request, send_file, render_template_string
 from PIL import Image, ImageOps
-app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 30 * 1024 * 1024
-PAGE = """<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>Image Cropper</title>
-<style>body{font-family:Arial;background:#10121c;color:#fff;margin:0;padding:22px}.card{max-width:560px;margin:auto;background:#202438;padding:22px;border-radius:18px}button{background:#765cff;color:white;border:0;padding:14px 18px;border-radius:10px;font-weight:bold}input{width:100%;margin:14px 0}label{display:block;margin-top:12px;color:#ddd}</style></head><body><div class='card'><h1>IMAGE CROPPER</h1><p>Upload an image, adjust the centered crop, and download a new copy.</p><form action='/crop' method='post' enctype='multipart/form-data'><input type='file' name='image' accept='image/*' required>
-<label>Crop width: <output id='wv'>90</output>%</label><input type='range' name='width' min='10' max='100' value='90' oninput="wv.value=this.value">
-<label>Crop height: <output id='hv'>90</output>%</label><input type='range' name='height' min='10' max='100' value='90' oninput="hv.value=this.value">
-<button type='submit'>CROP & DOWNLOAD</button></form><p>Centered crop • Original file is not changed</p></div></body></html>"""
+app=Flask(__name__); app.config["MAX_CONTENT_LENGTH"]=30*1024*1024
+PAGE=r"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>FlowCleanAI Smart Inpainting</title><style>*{box-sizing:border-box}body{font-family:Arial;background:#10121c;color:white;padding:16px}.card{max-width:760px;margin:auto;background:#202438;padding:20px;border-radius:16px}button,select{background:#765cff;color:white;border:0;padding:12px;border-radius:9px;margin:4px}input{accent-color:#927dff}.stage{width:100%;margin:14px auto;touch-action:none}canvas{width:100%;height:auto;display:block;cursor:crosshair}.muted{color:#bbb}</style></head><body><div class="card"><h2>SMART INPAINTING</h2><p>Paint over an object or blemish. Only painted pixels are repaired.</p><input id="file" type="file" accept="image/*"><p>Brush size <output id="bv">24</output> px <input id="brush" type="range" min="4" max="120" value="24"></p><p>Method <select id="method"><option value="telea">Telea</option><option value="ns">Navier–Stokes</option></select> Radius <input id="radius" type="range" min="1" max="15" value="5"><output id="rv">5</output></p><div class="stage"><canvas id="c"></canvas></div><button id="undo">UNDO</button><button id="clear">CLEAR MASK</button><button id="repair">SMART REPAIR</button><button id="save">DOWNLOAD PNG</button><p id="status" class="muted">Choose an image and paint the repair area.</p></div><script>
+const c=document.getElementById('c'),x=c.getContext('2d'),m=document.createElement('canvas'),mc=m.getContext('2d');let src=null,result=null,strokes=[],stroke=[],down=false;const b=document.getElementById('brush'),r=document.getElementById('radius'),status=document.getElementById('status');b.oninput=()=>bv.value=b.value;r.oninput=()=>rv.value=r.value;
+function draw(){if(!src)return;x.clearRect(0,0,c.width,c.height);x.drawImage(result||src,0,0);x.save();x.globalAlpha=.42;x.drawImage(m,0,0);x.restore()}
+function pt(e){let z=c.getBoundingClientRect();return [(e.clientX-z.left)*c.width/z.width,(e.clientY-z.top)*c.height/z.height]}
+function dab(p,q){mc.strokeStyle='white';mc.fillStyle='white';mc.lineWidth=b.value;mc.lineCap='round';mc.beginPath();mc.moveTo(...p);mc.lineTo(...q);mc.stroke();mc.beginPath();mc.arc(...q,b.value/2,0,Math.PI*2);mc.fill()}
+c.onpointerdown=e=>{if(!src)return;down=true;stroke=[pt(e)];c.setPointerCapture(e.pointerId);dab(stroke[0],stroke[0]);draw()};c.onpointermove=e=>{if(!down)return;let p=pt(e);dab(stroke[stroke.length-1],p);stroke.push(p);draw()};c.onpointerup=()=>{if(down){down=false;strokes.push({points:stroke,size:+b.value});stroke=[];result=null}};
+file.onchange=()=>{let im=new Image();im.onload=()=>{src=im;result=null;c.width=m.width=im.naturalWidth;c.height=m.height=im.naturalHeight;mc.clearRect(0,0,m.width,m.height);strokes=[];draw();status.textContent='Paint the object or blemish to repair.'};im.src=URL.createObjectURL(file.files[0])};
+function rebuild(){mc.clearRect(0,0,m.width,m.height);for(let s of strokes){mc.lineWidth=s.size;mc.lineCap='round';mc.strokeStyle='white';mc.fillStyle='white';mc.beginPath();s.points.forEach((p,i)=>i?mc.lineTo(...p):mc.moveTo(...p));mc.stroke();if(s.points.length){mc.beginPath();mc.arc(...s.points[0],s.size/2,0,7);mc.fill()}}result=null;draw()}
+undo.onclick=()=>{strokes.pop();rebuild()};clear.onclick=()=>{strokes=[];rebuild()};
+repair.onclick=async()=>{if(!src)return;status.textContent='Repairing…';let fd=new FormData();fd.append('image',await(await fetch(src.src)).blob(),'source.png');fd.append('mask',await(await fetch(m.toDataURL())).blob(),'mask.png');fd.append('method',method.value);fd.append('radius',r.value);let res=await fetch('/inpaint',{method:'POST',body:fd});if(!res.ok){status.textContent=await res.text();return}result=new Image();result.onload=()=>{draw();status.textContent='Repair preview ready. Download PNG to save.'};result.src=URL.createObjectURL(await res.blob())};
+save.onclick=()=>{if(!result){status.textContent='Run Smart Repair first.';return}let a=document.createElement('a');a.href=result.src;a.download='flowclean_repaired.png';a.click()};
+</script></body></html>"""
 @app.get("/")
 def home(): return render_template_string(PAGE)
-@app.post("/crop")
-def crop():
-    f=request.files.get("image")
-    if not f or not f.filename: return "Choose an image",400
-    try:
-        im=ImageOps.exif_transpose(Image.open(f)).convert("RGBA")
-        w,h=im.size
-        cw=max(1,int(w*max(10,min(100,int(request.form.get("width",90))))/100))
-        ch=max(1,int(h*max(10,min(100,int(request.form.get("height",90))))/100))
-        x=(w-cw)//2; y=(h-ch)//2
-        out=im.crop((x,y,x+cw,y+ch))
-        buf=BytesIO(); out.save(buf,"PNG"); buf.seek(0)
-        return send_file(buf,mimetype="image/png",as_attachment=True,download_name="image_cropped.png")
-    except Exception as e: return f"Could not crop image: {e}",400
+@app.post("/inpaint")
+def inpaint():
+ f=request.files.get("image"); mf=request.files.get("mask")
+ if not f or not mf:return "Image and painted mask are required.",400
+ try:
+  im=ImageOps.exif_transpose(Image.open(f)).convert("RGB"); mi=Image.open(mf).convert("L")
+  if mi.size!=im.size:mi=mi.resize(im.size,Image.Resampling.NEAREST)
+  src=cv2.cvtColor(np.array(im),cv2.COLOR_RGB2BGR); mask=np.where(np.array(mi)>10,255,0).astype(np.uint8)
+  if not np.any(mask):return "Paint an area before repairing.",400
+  method=cv2.INPAINT_NS if request.form.get("method")=="ns" else cv2.INPAINT_TELEA
+  radius=max(1,min(15,int(request.form.get("radius",5))))
+  out=cv2.cvtColor(cv2.inpaint(src,mask,radius,method),cv2.COLOR_BGR2RGB)
+  buf=BytesIO();Image.fromarray(out).save(buf,"PNG");buf.seek(0)
+  return send_file(buf,mimetype="image/png")
+ except Exception as e:return f"Could not repair image: {e}",400
+@app.get("/health")
+def health():return {"status":"ok"}
