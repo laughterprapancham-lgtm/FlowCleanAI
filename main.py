@@ -170,6 +170,8 @@ class SmartInpainting(App):
     def build(self):
         self.root = Builder.load_string(KV)
         self.root.ids.paint.app = self
+        self.strokes = []
+        self.current = []
         if platform == "android":
             try:
                 from android import activity
@@ -193,6 +195,11 @@ class SmartInpainting(App):
             )
 
     def selected(self, files):
+        # SAF callbacks are not guaranteed to arrive on Kivy's UI thread.
+        # All image decoding that updates widgets/canvas is dispatched to the UI thread.
+        Clock.schedule_once(lambda dt: self._selected_on_ui(files), 0)
+
+    def _selected_on_ui(self, files):
         if not files:
             self.status = "No image selected."
             return
@@ -680,13 +687,34 @@ class SmartInpainting(App):
                     "The file was copied but its codec/container may be unsupported."
                 )
 
-            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
-            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+            # Some Android OpenCV/codec combinations report 0x0 metadata even
+            # though frames can be decoded. Trust the first decoded frame instead.
+            reported_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            reported_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            fps = float(cap.get(cv2.CAP_PROP_FPS))
+            if not np.isfinite(fps) or fps < 1.0 or fps > 120.0:
+                fps = 24.0
+            total = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
 
-            if width <= 0 or height <= 0:
-                raise RuntimeError("Video has invalid frame dimensions")
+            ok, first_frame = cap.read()
+            if not ok or first_frame is None or first_frame.ndim < 2:
+                raise RuntimeError(
+                    "OpenCV opened the file but could not decode its first frame. "
+                    f"Reported dimensions: {reported_width}x{reported_height}. "
+                    "Try a standard MP4/H.264 video."
+                )
+
+            height, width = first_frame.shape[:2]
+            if width < 2 or height < 2:
+                raise RuntimeError(
+                    f"Decoded frame is too small: {width}x{height}."
+                )
+
+            # MP4 encoders commonly require even frame dimensions.
+            output_width = width - (width % 2)
+            output_height = height - (height % 2)
+            if output_width < 2 or output_height < 2:
+                raise RuntimeError(f"Unsupported frame dimensions: {width}x{height}.")
 
             mask = self._detect_corner_mask(cap, width, height, total)
             if not np.any(mask):
@@ -699,25 +727,35 @@ class SmartInpainting(App):
             dest = folder / (Path(source_name).stem + "_cleaned.mp4")
 
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-            out = cv2.VideoWriter(str(dest), fourcc, fps, (width, height))
+            out = cv2.VideoWriter(
+                str(dest), fourcc, fps, (output_width, output_height)
+            )
             if not out.isOpened():
                 raise RuntimeError(
                     "OpenCV could not create the output MP4 on this device."
                 )
 
             flag = cv2.INPAINT_NS if self.method == "ns" else cv2.INPAINT_TELEA
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            # Process the already-decoded first frame, then continue from frame 2.
             done = 0
-
+            frame = first_frame
             while True:
-                ok, frame = cap.read()
-                if not ok:
-                    break
+                if frame is None:
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        break
 
-                cleaned = cv2.inpaint(frame, mask, 5, flag)
+                if frame.shape[1] != width or frame.shape[0] != height:
+                    frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
+                if output_width != width or output_height != height:
+                    frame = frame[:output_height, :output_width]
+
+                frame_mask = mask[:output_height, :output_width]
+                cleaned = cv2.inpaint(frame, frame_mask, 5, flag)
                 out.write(cleaned)
                 done += 1
 
+                frame = None
                 if done == 1 or done % 5 == 0 or (total and done == total):
                     if total > 0:
                         percent = min(100, int(done * 100 / total))
