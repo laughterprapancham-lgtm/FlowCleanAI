@@ -34,3 +34,20 @@ def inpaint():
  except Exception as e:return f"Could not repair image: {e}",400
 @app.get("/health")
 def health():return {"status":"ok"}
+import tempfile
+import os
+from flask import request, send_file
+from auto_video_cleaner import clean_video_auto
+
+@app.route("/auto-clean-video", methods=["POST"])
+def auto_clean_video_route():
+    video_file = request.files.get("video")
+    if not video_file:
+        return {"error": "No video uploaded"}, 400
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        in_path = os.path.join(tmpdir, "input.mp4")
+        out_path = os.path.join(tmpdir, "output_clean.mp4")
+        video_file.save(in_path)
+        clean_video_auto(in_path, out_path)
+        return send_file(out_path, as_attachment=True, download_name="cleaned_video.mp4")
