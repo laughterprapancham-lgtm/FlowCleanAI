@@ -1,10 +1,12 @@
 from fastapi import FastAPI, UploadFile, File, Form
+from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, FileResponse
 from pathlib import Path
 import subprocess, uuid, json, html
 
 app = FastAPI(title="FlowClean AI")
 BASE = Path(__file__).parent
+app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
 UPLOADS = BASE / "uploads"
 OUTPUTS = BASE / "outputs"
 UPLOADS.mkdir(exist_ok=True)
@@ -23,8 +25,10 @@ def home():
     input{margin:15px 0;max-width:100%}
     img,video{width:100%;border-radius:12px;margin-top:12px}
     a{color:#a99aff}
-    </style></head><body>
-    <h1 style="color:#9b83ff">FLOWCLEAN AI</h1>
+    </style></head><body><h1 style="color:#9b83ff">
+<img src="/static/launchericon-192x192.png" width="65" style="vertical-align:middle">
+FLOWCLEAN AI
+</h1>
     <div class="card">
     <h2>Image & Video Inspector</h2>
     <form action="/inspect" method="post" enctype="multipart/form-data">
