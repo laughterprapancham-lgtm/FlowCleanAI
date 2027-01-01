@@ -389,11 +389,13 @@ class SmartInpainting(App):
 
     def _import_video_worker(self, source_uri):
         try:
-            local_path = self._copy_video_to_cache(source_uri)
+            local_path, display_name = self._copy_content_uri_to_private_file(
+                source_uri, "flowclean_import"
+            )
             self.video_path = local_path
-            self.video_name = Path(local_path).name
+            self.video_name = display_name
             self.set_status(
-                f"Video ready: {self.video_name}\nTap AUTO CLEAN VIDEO"
+                f"Video ready: {display_name}\nTap AUTO CLEAN VIDEO"
             )
         except Exception as e:
             self.video_path = None
@@ -401,61 +403,52 @@ class SmartInpainting(App):
         finally:
             self.video_importing = False
 
-    def _copy_video_to_cache(self, source_uri):
-        """Copy Android content:// data to a normal local path for OpenCV."""
+    def _copy_content_uri_to_private_file(self, source_uri, prefix):
+        """Copy Android SAF content:// data to app-private storage using Java byte[]."""
         if platform != "android" or not source_uri.startswith("content://"):
             if not os.path.isfile(source_uri):
                 raise FileNotFoundError(source_uri)
-            return source_uri
+            return source_uri, Path(source_uri).name
 
         from jnius import autoclass
-
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
-        OpenableColumns = autoclass(
-            "android.provider.OpenableColumns"
-        )
+        OpenableColumns = autoclass("android.provider.OpenableColumns")
         Uri = autoclass("android.net.Uri")
+        Byte = autoclass("java.lang.Byte")
+        JavaArray = autoclass("java.lang.reflect.Array")
+        FileOutputStream = autoclass("java.io.FileOutputStream")
 
-        activity_instance = PythonActivity.mActivity
-        resolver = activity_instance.getContentResolver()
+        resolver = PythonActivity.mActivity.getContentResolver()
         uri = Uri.parse(source_uri)
-
-        display_name = "selected_video.mp4"
+        display_name = prefix + ".mp4"
         cursor = None
         try:
             cursor = resolver.query(uri, None, None, None, None)
             if cursor is not None and cursor.moveToFirst():
-                name_index = cursor.getColumnIndex(
-                    OpenableColumns.DISPLAY_NAME
-                )
-                if name_index >= 0:
-                    candidate = cursor.getString(name_index)
+                index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if index >= 0:
+                    candidate = cursor.getString(index)
                     if candidate:
                         display_name = str(candidate)
         finally:
             if cursor is not None:
                 cursor.close()
 
-        # Keep the provider's filename extension where possible.
-        safe_name = Path(display_name).name.replace("/", "_").replace("\\", "_")
-        if not Path(safe_name).suffix:
-            safe_name += ".mp4"
-
+        suffix = Path(display_name).suffix
+        if not suffix:
+            suffix = ".mp4" if prefix == "flowclean_import" else ".img"
         import_dir = Path(self.user_data_dir) / "imports"
         import_dir.mkdir(parents=True, exist_ok=True)
-        destination = import_dir / safe_name
-        temporary = import_dir / (safe_name + ".part")
+        destination = import_dir / (prefix + suffix.lower())
+        temporary = import_dir / (prefix + suffix.lower() + ".part")
 
-        input_stream = resolver.openInputStream(uri)
-        if input_stream is None:
-            raise RuntimeError("Android could not open the selected video URI")
-
-        Byte = autoclass("java.lang.Byte")
-        JavaArray = autoclass("java.lang.reflect.Array")
-        FileOutputStream = autoclass("java.io.FileOutputStream")
-        buffer = JavaArray.newInstance(Byte.TYPE, 65536)
+        input_stream = None
         fos = None
         try:
+            input_stream = resolver.openInputStream(uri)
+            if input_stream is None:
+                raise RuntimeError("Android could not open the selected URI")
+            buffer = JavaArray.newInstance(Byte.TYPE, 65536)
             fos = FileOutputStream(str(temporary))
             while True:
                 count = input_stream.read(buffer)
@@ -463,18 +456,31 @@ class SmartInpainting(App):
                     break
                 fos.write(buffer, 0, count)
             fos.flush()
+        except Exception as e:
+            try:
+                if temporary.exists():
+                    temporary.unlink()
+            except Exception:
+                pass
+            raise RuntimeError(f"Could not copy Android file URI: {e}")
         finally:
             if fos is not None:
-                fos.close()
-            input_stream.close()
+                try:
+                    fos.close()
+                except Exception:
+                    pass
+            if input_stream is not None:
+                try:
+                    input_stream.close()
+                except Exception:
+                    pass
 
-        if not temporary.exists() or temporary.stat().st_size == 0:
+        if not temporary.exists() or temporary.stat().st_size <= 0:
             if temporary.exists():
                 temporary.unlink()
-            raise RuntimeError("The imported video is empty")
-
+            raise RuntimeError("The selected file was copied as an empty file")
         temporary.replace(destination)
-        return str(destination)
+        return str(destination), display_name
 
     def start_auto_video(self):
         if self.processing:
