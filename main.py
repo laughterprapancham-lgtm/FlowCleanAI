@@ -55,10 +55,10 @@ BoxLayout:
         height: "42dp"
         spacing: "5dp"
         Button:
-            text: "SCAN IMAGE"
+            text: "AUTO SCAN IMAGE"
             on_release: app.scan_image()
         Button:
-            text: "SCAN VIDEO"
+            text: "AUTO SCAN VIDEO"
             on_release: app.preview_video_mark()
     BoxLayout:
         size_hint_y: None
@@ -71,8 +71,8 @@ BoxLayout:
         height: "46dp"
         spacing: "5dp"
         Button:
-            text: "REMOVE IMAGE MARKS"
-            on_release: app.repair()
+            text: "AUTO CLEAN IMAGE"
+            on_release: app.auto_clean_image()
         Button:
             text: "AUTO CLEAN VIDEO"
             background_color: (.2, .75, .45, 1)
@@ -391,6 +391,16 @@ class SmartInpainting(App):
             self.status = f"Scan complete: {len(boxes)} candidate mark area(s). Red boxes show detected areas. Tap REMOVE IMAGE MARKS."
         except Exception as e:
             self.status = f"Image scan failed: {e}"
+
+    def auto_clean_image(self):
+        if self.image is None:
+            self.status = "Choose an image first."
+            return
+        self.status = "Scanning image automatically..."
+        self.scan_image()
+        if self.image_scanned and np.any(self.mask):
+            self.status = "Watermark regions detected. Cleaning automatically..."
+            Clock.schedule_once(lambda dt: self.repair(), 0.05)
 
     def repair(self):
         if self.image is None:
