@@ -6,5 +6,6 @@
   "display": "standalone",
   "background_color": "#10121c",
   "theme_color": "#10121c",
-  "orientation": "portrait"
+  "orientation": "portrait",
+  "description": "FlowClean AI helps inspect authorized images and videos and view media details."
 }
