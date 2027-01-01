@@ -50,33 +50,16 @@ BoxLayout:
         id: video_preview
         size_hint_y: None
         height: "74dp"
-    Label:
-        text: "Brush: " + str(int(app.brush)) + " px"
-        size_hint_y: None
-        height: "22dp"
-        color: "white"
-    Slider:
-        min: 4
-        max: 100
-        value: 24
-        size_hint_y: None
-        height: "28dp"
-        on_value: app.brush = self.value
     BoxLayout:
         size_hint_y: None
         height: "42dp"
+        spacing: "5dp"
         Button:
-            text: "TELEA"
-            on_release: app.method = "telea"
+            text: "SCAN IMAGE"
+            on_release: app.scan_image()
         Button:
-            text: "NS"
-            on_release: app.method = "ns"
-        Button:
-            text: "UNDO"
-            on_release: app.undo()
-        Button:
-            text: "CLEAR"
-            on_release: app.clear()
+            text: "SCAN VIDEO"
+            on_release: app.preview_video_mark()
     BoxLayout:
         size_hint_y: None
         height: "42dp"
@@ -88,11 +71,8 @@ BoxLayout:
         height: "46dp"
         spacing: "5dp"
         Button:
-            text: "SMART REPAIR"
+            text: "REMOVE IMAGE MARKS"
             on_release: app.repair()
-        Button:
-            text: "PREVIEW WATERMARK"
-            on_release: app.preview_video_mark()
         Button:
             text: "AUTO CLEAN VIDEO"
             background_color: (.2, .75, .45, 1)
@@ -228,6 +208,8 @@ class SmartInpainting(App):
     video_preview_frame = None
     video_boxes = []
     video_detecting = False
+    image_boxes = []
+    image_scanned = False
 
     def build(self):
         self.root = Builder.load_string(KV)
@@ -355,12 +337,58 @@ class SmartInpainting(App):
             tex = CoreImage(buf, ext="png").texture
             Rectangle(texture=tex, pos=draw_pos, size=(draw_w, draw_h))
 
+    def scan_image(self):
+        if self.image is None:
+            self.status = "Choose an image first."
+            return
+        try:
+            rgb = np.asarray(self.image)
+            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            local = cv2.GaussianBlur(gray, (5, 5), 0)
+            bright = cv2.inRange(local, 165, 255)
+            texture = cv2.absdiff(gray, local)
+            candidate = cv2.bitwise_and(bright, cv2.inRange(texture, 0, 24))
+            h, w = gray.shape[:2]
+            corner = np.zeros((h, w), np.uint8)
+            bh, bw = max(1, int(h * .30)), max(1, int(w * .30))
+            corner[:bh, :bw] = 255
+            corner[:bh, w-bw:] = 255
+            corner[h-bh:, :bw] = 255
+            corner[h-bh:, w-bw:] = 255
+            candidate = cv2.bitwise_and(candidate, corner)
+            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 5))
+            candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE, kernel, iterations=2)
+            candidate = cv2.dilate(candidate, np.ones((3, 3), np.uint8), iterations=1)
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(candidate, 8)
+            mask = np.zeros((h, w), np.uint8)
+            boxes = []
+            min_area = max(12, int(w * h * 0.00002))
+            max_area = int(w * h * 0.04)
+            for i in range(1, count):
+                x, y, bw2, bh2, area = [int(v) for v in stats[i]]
+                if min_area <= area <= max_area and bw2 >= 3 and bh2 >= 3:
+                    mask[labels == i] = 255
+                    boxes.append((x, y, bw2, bh2))
+            if not boxes:
+                self.image_scanned = False
+                self.status = "No clear watermark candidate found. Choose another image or check manually."
+                self.root.ids.video_preview.set_preview(self.image, [])
+                return
+            self.mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=1)
+            self.image_boxes = boxes
+            self.image_scanned = True
+            self.root.ids.video_preview.set_preview(self.image, boxes)
+            self.status = f"Scan complete: {len(boxes)} candidate mark area(s). Red boxes show detected areas. Tap REMOVE IMAGE MARKS."
+        except Exception as e:
+            self.status = f"Image scan failed: {e}"
+
     def repair(self):
         if self.image is None:
             self.status = "Choose an image first."
             return
-        if not np.any(self.mask):
-            self.status = "Paint an area first."
+        if not self.image_scanned or not np.any(self.mask):
+            self.status = "Tap SCAN IMAGE first."
             return
         try:
             src = cv2.cvtColor(np.array(self.image), cv2.COLOR_RGB2BGR)
@@ -767,8 +795,8 @@ class SmartInpainting(App):
         stable |= corner & (mean_val >= 155) & (std_val <= 28)
 
         raw = stable.astype(np.uint8) * 255
-        # Join anti-aliased letters and small gaps before component filtering.
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        # Group nearby glyphs into complete multi-part watermark regions.
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 7))
         raw = cv2.morphologyEx(raw, cv2.MORPH_CLOSE, kernel, iterations=2)
 
         count, labels, stats, _ = cv2.connectedComponentsWithStats(
