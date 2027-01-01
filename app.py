@@ -12,6 +12,23 @@ OUTPUTS = BASE / "outputs"
 UPLOADS.mkdir(exist_ok=True)
 OUTPUTS.mkdir(exist_ok=True)
 
+MAX_UPLOAD_BYTES = 300 * 1024 * 1024
+
+async def save_upload(upload: UploadFile, destination: Path):
+    # Stream in 1 MB chunks to avoid loading a large video into RAM.
+    total = 0
+    with destination.open("wb") as target:
+        while True:
+            chunk = await upload.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_UPLOAD_BYTES:
+                destination.unlink(missing_ok=True)
+                raise ValueError("File too large (max 300 MB)")
+            target.write(chunk)
+    return total
+
 @app.get("/", response_class=HTMLResponse)
 def home():
     return """
@@ -55,10 +72,10 @@ async def inspect(media: UploadFile = File(...)):
 
     uid = uuid.uuid4().hex[:12]
     dest = UPLOADS / f"{uid}{ext}"
-    data = await media.read()
-    if len(data) > 300 * 1024 * 1024:
-        return HTMLResponse("<h2>File too large (max 300 MB)</h2><a href='/'>Go back</a>",413)
-    dest.write_bytes(data)
+    try:
+        file_size = await save_upload(media, dest)
+    except ValueError as e:
+        return HTMLResponse(f"<h2>{html.escape(str(e))}</h2><a href='/'>Go back</a>",413)
 
     details = []
     preview = ""
@@ -69,7 +86,7 @@ async def inspect(media: UploadFile = File(...)):
             details = [f"Type: Image ({im.format})",
                        f"Resolution: {im.width} × {im.height}",
                        f"Mode: {im.mode}",
-                       f"File size: {len(data)/1024/1024:.2f} MB"]
+                       f"File size: {file_size/1024/1024:.2f} MB"]
             preview = f'<img src="/media/{uid}{ext}">'
         except Exception as e:
             details = [f"Image inspection error: {e}"]
@@ -84,7 +101,7 @@ async def inspect(media: UploadFile = File(...)):
             info = json.loads(result.stdout)
             fmt = info.get("format",{})
             details = [f"Duration: {float(fmt.get('duration',0)):.2f} seconds",
-                       f"File size: {len(data)/1024/1024:.2f} MB"]
+                       f"File size: {file_size/1024/1024:.2f} MB"]
             for s in info.get("streams",[]):
                 if s.get("codec_type") == "video":
                     details += [f"Video codec: {s.get('codec_name','unknown')}",
@@ -92,7 +109,7 @@ async def inspect(media: UploadFile = File(...)):
                                 f"Frame rate: {s.get('r_frame_rate')}"]
                 elif s.get("codec_type") == "audio":
                     details += [f"Audio codec: {s.get('codec_name','unknown')}"]
-            preview = f'<video controls playsinline src="/media/{uid}{ext}"></video>'
+            preview = f'<video controls playsinline preload="metadata" src="/media/{uid}{ext}"></video>'
         except Exception as e:
             details = [f"Video inspection error: {e}"]
 
@@ -113,7 +130,10 @@ def get_media(filename: str):
     path = UPLOADS / Path(filename).name
     if not path.is_file():
         return HTMLResponse("File not found",404)
-    return FileResponse(path)
+    return FileResponse(
+        path,
+        headers={"Accept-Ranges": "bytes", "Cache-Control": "public, max-age=3600"},
+    )
 
 
 @app.post("/frames", response_class=HTMLResponse)
@@ -125,7 +145,10 @@ async def frames(media: UploadFile = File(...), count: int = Form(6)):
     count = max(2, min(12, count))
     uid = uuid.uuid4().hex[:10]
     video = UPLOADS / f"{uid}{ext}"
-    video.write_bytes(await media.read())
+    try:
+        await save_upload(media, video)
+    except ValueError as e:
+        return HTMLResponse(f"{html.escape(str(e))}<br><a href='/'>Go back</a>",413)
     folder = OUTPUTS / uid
     folder.mkdir(exist_ok=True)
     try:
