@@ -1,165 +1,393 @@
 from pathlib import Path
-import numpy as np, cv2
+from io import BytesIO
+import threading
+import numpy as np
+import cv2
 from PIL import Image, ImageOps
 from kivy.app import App
 from kivy.lang import Builder
-from kivy.properties import StringProperty, NumericProperty, ObjectProperty
+from kivy.clock import Clock
+from kivy.properties import StringProperty, NumericProperty
 from kivy.uix.widget import Widget
-from kivy.graphics import Color, Line, Ellipse
+from kivy.graphics import Color, Line, Ellipse, Rectangle
+from kivy.core.image import Image as CoreImage
 from kivy.utils import platform
 from plyer import filechooser
-KV=r"""
+
+KV = r"""
 BoxLayout:
- orientation:"vertical"
- padding:"8dp"
- spacing:"5dp"
- canvas.before:
-  Color:
-   rgba:(.05,.06,.1,1)
-  Rectangle:
-   pos:self.pos
-   size:self.size
- Label:
-  text:"SMART INPAINTING"
-  size_hint_y:None
-  height:"36dp"
-  color:(.7,.6,1,1)
-  bold:True
- Button:
-  text:"CHOOSE IMAGE"
-  size_hint_y:None
-  height:"44dp"
-  on_release:app.pick()
- PaintArea:
-  id:paint
-  size_hint_y:1
- Label:
-  text:"Brush: "+str(int(app.brush))+" px"
-  size_hint_y:None
-  height:"22dp"
-  color:"white"
- Slider:
-  min:4
-  max:100
-  value:24
-  size_hint_y:None
-  height:"28dp"
-  on_value:app.brush=self.value
- BoxLayout:
-  size_hint_y:None
-  height:"42dp"
-  Button:
-   text:"TELEA"
-   on_release:app.method="telea"
-  Button:
-   text:"NS"
-   on_release:app.method="ns"
-  Button:
-   text:"UNDO"
-   on_release:app.undo()
-  Button:
-   text:"CLEAR"
-   on_release:app.clear()
- Button:
-  text:"SMART REPAIR"
-  size_hint_y:None
-  height:"46dp"
-  on_release:app.repair()
- Button:
-  text:"SAVE REPAIRED PNG"
-  size_hint_y:None
-  height:"44dp"
-  on_release:app.save()
- Label:
-  text:app.status
-  size_hint_y:None
-  height:"38dp"
-  color:(.7,.95,.75,1)
-  text_size:self.width,None
+    orientation: "vertical"
+    padding: "8dp"
+    spacing: "5dp"
+    canvas.before:
+        Color:
+            rgba: (.05, .06, .1, 1)
+        Rectangle:
+            pos: self.pos
+            size: self.size
+    Label:
+        text: "FLOWCLEAN AI — IMAGE & VIDEO"
+        size_hint_y: None
+        height: "36dp"
+        color: (.7, .6, 1, 1)
+        bold: True
+    BoxLayout:
+        size_hint_y: None
+        height: "44dp"
+        spacing: "5dp"
+        Button:
+            text: "CHOOSE IMAGE"
+            on_release: app.pick()
+        Button:
+            text: "CHOOSE VIDEO"
+            background_color: (.2, .55, .9, 1)
+            on_release: app.pick_video()
+    PaintArea:
+        id: paint
+        size_hint_y: 1
+    Label:
+        text: "Brush: " + str(int(app.brush)) + " px"
+        size_hint_y: None
+        height: "22dp"
+        color: "white"
+    Slider:
+        min: 4
+        max: 100
+        value: 24
+        size_hint_y: None
+        height: "28dp"
+        on_value: app.brush = self.value
+    BoxLayout:
+        size_hint_y: None
+        height: "42dp"
+        Button:
+            text: "TELEA"
+            on_release: app.method = "telea"
+        Button:
+            text: "NS"
+            on_release: app.method = "ns"
+        Button:
+            text: "UNDO"
+            on_release: app.undo()
+        Button:
+            text: "CLEAR"
+            on_release: app.clear()
+    BoxLayout:
+        size_hint_y: None
+        height: "46dp"
+        spacing: "5dp"
+        Button:
+            text: "SMART REPAIR"
+            on_release: app.repair()
+        Button:
+            text: "AUTO CLEAN VIDEO"
+            background_color: (.2, .75, .45, 1)
+            on_release: app.start_auto_video()
+    Button:
+        text: "SAVE REPAIRED PNG"
+        size_hint_y: None
+        height: "44dp"
+        on_release: app.save()
+    Label:
+        text: app.status
+        size_hint_y: None
+        height: "46dp"
+        color: (.7, .95, .75, 1)
+        text_size: self.width, None
+        halign: "center"
+        valign: "middle"
 """
+
+
 class PaintArea(Widget):
- def on_touch_down(self,t):
-  if self.collide_point(*t.pos) and self.app and self.app.image is not None:
-   t.grab(self);self.app.start(self.map(t.pos));return True
-  return super().on_touch_down(t)
- def on_touch_move(self,t):
-  if t.grab_current is self:self.app.move(self.map(t.pos));return True
-  return super().on_touch_move(t)
- def on_touch_up(self,t):
-  if t.grab_current is self:t.ungrab(self);self.app.finish();return True
-  return super().on_touch_up(t)
- def map(self,pos):
-  w,h=self.app.image.size;scale=min(self.width/w,self.height/h);dw,dh=w*scale,h*scale
-  left=self.x+(self.width-dw)/2;bottom=self.y+(self.height-dh)/2
-  return (max(0,min(w-1,int((pos[0]-left)/scale))),max(0,min(h-1,int((self.height-(pos[1]-bottom))/scale))))
- def mark(self,pts,size):
-  if not pts:return
-  with self.canvas:
-   Color(1,.2,.2,.7)
-   if len(pts)==1:
-    x,y=pts[0];Ellipse(pos=(x-size/2,y-size/2),size=(size,size))
-   else:Line(points=[v for p in pts for v in p],width=max(1,size/2),cap="round",joint="round")
+    def on_touch_down(self, t):
+        if self.collide_point(*t.pos) and self.app and self.app.image is not None:
+            t.grab(self)
+            self.app.start(self.map(t.pos))
+            return True
+        return super().on_touch_down(t)
+
+    def on_touch_move(self, t):
+        if t.grab_current is self:
+            self.app.move(self.map(t.pos))
+            return True
+        return super().on_touch_move(t)
+
+    def on_touch_up(self, t):
+        if t.grab_current is self:
+            t.ungrab(self)
+            self.app.finish()
+            return True
+        return super().on_touch_up(t)
+
+    def map(self, pos):
+        w, h = self.app.image.size
+        scale = min(self.width / w, self.height / h)
+        dw, dh = w * scale, h * scale
+        left = self.x + (self.width - dw) / 2
+        bottom = self.y + (self.height - dh) / 2
+        return (
+            max(0, min(w - 1, int((pos[0] - left) / scale))),
+            max(0, min(h - 1, int((self.height - (pos[1] - bottom)) / scale))),
+        )
+
+    def mark(self, pts, size):
+        if not pts:
+            return
+        with self.canvas:
+            Color(1, .2, .2, .7)
+            if len(pts) == 1:
+                x, y = pts[0]
+                Ellipse(pos=(x - size / 2, y - size / 2), size=(size, size))
+            else:
+                Line(
+                    points=[v for p in pts for v in p],
+                    width=max(1, size / 2),
+                    cap="round",
+                    joint="round",
+                )
+
+
 class SmartInpainting(App):
- status=StringProperty("Choose an image and paint an area.")
- brush=NumericProperty(24);method=StringProperty("telea")
- image=None;fixed=None;mask=None;strokes=[];current=[]
- def build(self):
-  self.root=Builder.load_string(KV);self.root.ids.paint.app=self;return self.root
- def pick(self):
-  filechooser.open_file(on_selection=self.selected,filters=[("Images","*.png","*.jpg","*.jpeg","*.webp")])
- def selected(self,files):
-  if not files:return
-  try:
-   self.path=files[0];self.image=ImageOps.exif_transpose(Image.open(self.path)).convert("RGB")
-   self.mask=np.zeros((self.image.height,self.image.width),np.uint8);self.fixed=None;self.strokes=[]
-   self.status=f"Loaded {self.image.width}×{self.image.height}. Paint over area."
-   self.show(self.image)
-  except Exception as e:self.status=f"Open failed: {e}"
- def start(self,p):self.current=[p];self.paint(p,p)
- def move(self,p):
-  if self.current:self.paint(self.current[-1],p);self.current.append(p)
- def paint(self,a,b):
-  size=int(self.brush);cv2.line(self.mask,a,b,255,size,cv2.LINE_AA);self.root.ids.paint.mark([a,b],size);self.fixed=None
- def finish(self):
-  if self.current:self.strokes.append((self.current[:],int(self.brush)))
-  self.current=[]
- def redraw_mask(self):
-  self.mask[:]=0;self.root.ids.paint.canvas.clear()
-  for pts,size in self.strokes:
-   if len(pts)==1:cv2.circle(self.mask,pts[0],max(1,size//2),255,-1)
-   else:
-    for a,b in zip(pts,pts[1:]):cv2.line(self.mask,a,b,255,size,cv2.LINE_AA)
-   self.root.ids.paint.mark(pts,size)
-  self.fixed=None
- def undo(self):
-  if self.strokes:self.strokes.pop();self.redraw_mask()
- def clear(self):
-  if self.mask is not None:self.strokes=[];self.redraw_mask();self.show(self.image);self.status="Mask cleared."
- def show(self,im):
-  from kivy.core.image import Image as CoreImage
-  from io import BytesIO
-  buf=BytesIO();im.save(buf,format="PNG");buf.seek(0)
-  self.root.ids.paint.canvas.before.clear()
-  with self.root.ids.paint.canvas.before:
-   Color(1,1,1,1)
-   from kivy.graphics import Rectangle
-   tex=CoreImage(buf,ext="png").texture
-   Rectangle(texture=tex,pos=self.root.ids.paint.pos,size=self.root.ids.paint.size)
- def repair(self):
-  if self.image is None:self.status="Choose an image first.";return
-  if not np.any(self.mask):self.status="Paint an area first.";return
-  try:
-   src=cv2.cvtColor(np.array(self.image),cv2.COLOR_RGB2BGR)
-   flag=cv2.INPAINT_NS if self.method=="ns" else cv2.INPAINT_TELEA
-   out=cv2.inpaint(src,self.mask,5,flag)
-   self.fixed=Image.fromarray(cv2.cvtColor(out,cv2.COLOR_BGR2RGB));self.show(self.fixed)
-   self.status="Repair preview ready. Save PNG when satisfied."
-  except Exception as e:self.status=f"Repair failed: {e}"
- def save(self):
-  if self.fixed is None:self.status="Run Smart Repair first.";return
-  try:
-   folder=Path("/storage/emulated/0/Pictures/FlowCleanAI") if platform=="android" else Path(self.user_data_dir)/"exports"
-   folder.mkdir(parents=True,exist_ok=True);dest=folder/(Path(self.path).stem+"_repaired.png");self.fixed.save(dest,"PNG")
-   self.status=f"Saved: {dest}"
-  except Exception as e:self.status=f"Save failed: {e}"
-if __name__=="__main__":SmartInpainting().run()
+    status = StringProperty("Choose an image to paint or a video to auto-clean.")
+    brush = NumericProperty(24)
+    method = StringProperty("telea")
+    image = None
+    fixed = None
+    mask = None
+    path = None
+    video_path = None
+    processing = False
+    strokes = []
+    current = []
+
+    def build(self):
+        self.root = Builder.load_string(KV)
+        self.root.ids.paint.app = self
+        return self.root
+
+    def set_status(self, text):
+        Clock.schedule_once(lambda dt: setattr(self, "status", text))
+
+    # --- IMAGE SELECTION & INPAINTING ---
+    def pick(self):
+        filechooser.open_file(
+            on_selection=self.selected,
+            filters=[("Images", "*.png", "*.jpg", "*.jpeg", "*.webp")],
+        )
+
+    def selected(self, files):
+        if not files:
+            return
+        try:
+            self.path = files[0]
+            self.image = ImageOps.exif_transpose(Image.open(self.path)).convert("RGB")
+            self.mask = np.zeros((self.image.height, self.image.width), np.uint8)
+            self.fixed = None
+            self.strokes = []
+            self.status = f"Loaded image {self.image.width}x{self.image.height}. Paint over area."
+            self.show(self.image)
+        except Exception as e:
+            self.status = f"Open failed: {e}"
+
+    def start(self, p):
+        self.current = [p]
+        self.paint(p, p)
+
+    def move(self, p):
+        if self.current:
+            self.paint(self.current[-1], p)
+            self.current.append(p)
+
+    def paint(self, a, b):
+        size = int(self.brush)
+        cv2.line(self.mask, a, b, 255, size, cv2.LINE_AA)
+        self.root.ids.paint.mark([a, b], size)
+        self.fixed = None
+
+    def finish(self):
+        if self.current:
+            self.strokes.append((self.current[:], int(self.brush)))
+        self.current = []
+
+    def redraw_mask(self):
+        self.mask[:] = 0
+        self.root.ids.paint.canvas.clear()
+        for pts, size in self.strokes:
+            if len(pts) == 1:
+                cv2.circle(self.mask, pts[0], max(1, size // 2), 255, -1)
+            else:
+                for a, b in zip(pts, pts[1:]):
+                    cv2.line(self.mask, a, b, 255, size, cv2.LINE_AA)
+            self.root.ids.paint.mark(pts, size)
+        self.fixed = None
+
+    def undo(self):
+        if self.strokes:
+            self.strokes.pop()
+            self.redraw_mask()
+
+    def clear(self):
+        if self.mask is not None:
+            self.strokes = []
+            self.redraw_mask()
+            self.show(self.image)
+            self.status = "Mask cleared."
+
+    def show(self, im):
+        buf = BytesIO()
+        im.save(buf, format="PNG")
+        buf.seek(0)
+        self.root.ids.paint.canvas.before.clear()
+        with self.root.ids.paint.canvas.before:
+            Color(1, 1, 1, 1)
+            tex = CoreImage(buf, ext="png").texture
+            Rectangle(
+                texture=tex,
+                pos=self.root.ids.paint.pos,
+                size=self.root.ids.paint.size,
+            )
+
+    def repair(self):
+        if self.image is None:
+            self.status = "Choose an image first."
+            return
+        if not np.any(self.mask):
+            self.status = "Paint an area first."
+            return
+        try:
+            src = cv2.cvtColor(np.array(self.image), cv2.COLOR_RGB2BGR)
+            flag = cv2.INPAINT_NS if self.method == "ns" else cv2.INPAINT_TELEA
+            out = cv2.inpaint(src, self.mask, 5, flag)
+            self.fixed = Image.fromarray(cv2.cvtColor(out, cv2.COLOR_BGR2RGB))
+            self.show(self.fixed)
+            self.status = "Repair preview ready. Save PNG when satisfied."
+        except Exception as e:
+            self.status = f"Repair failed: {e}"
+
+    def save(self):
+        if self.fixed is None:
+            self.status = "Run Smart Repair first."
+            return
+        try:
+            folder = (
+                Path("/storage/emulated/0/Pictures/FlowCleanAI")
+                if platform == "android"
+                else Path(self.user_data_dir) / "exports"
+            )
+            folder.mkdir(parents=True, exist_ok=True)
+            dest = folder / (Path(self.path).stem + "_repaired.png")
+            self.fixed.save(dest, "PNG")
+            self.status = f"Saved: {dest}"
+        except Exception as e:
+            self.status = f"Save failed: {e}"
+
+    # --- VIDEO SELECTION & AUTO CLEAN ---
+    def pick_video(self):
+        filechooser.open_file(
+            on_selection=self.video_selected,
+            filters=[("Videos", "*.mp4", "*.mov", "*.mkv", "*.avi", "*.webm")],
+        )
+
+    def video_selected(self, files):
+        if not files:
+            return
+        self.video_path = files[0]
+        self.status = f"Video selected: {Path(self.video_path).name}\nTap AUTO CLEAN VIDEO"
+
+    def start_auto_video(self):
+        if self.processing:
+            self.status = "Video is already processing..."
+            return
+        if not self.video_path:
+            self.status = "Choose a video first."
+            return
+        self.processing = True
+        self.status = "Detecting static bright region..."
+        threading.Thread(target=self._process_video_worker, daemon=True).start()
+
+    def _detect_corner_mask(self, cap, width, height, total_frames):
+        # निचले-दाएँ कोने (25%) से कुछ सैंपल फ्रेम लेकर स्थिर चमकीला क्षेत्र पहचानें
+        y1 = int(height * 0.75)
+        x1 = int(width * 0.75)
+        sample_indices = np.linspace(
+            0, max(0, total_frames - 1), min(12, max(1, total_frames)), dtype=int
+        )
+        grays = []
+        for idx in sample_indices:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+            ok, frame = cap.read()
+            if ok:
+                roi = frame[y1:height, x1:width]
+                grays.append(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32))
+        if not grays:
+            return np.zeros((height, width), np.uint8)
+
+        stack = np.stack(grays, axis=0)
+        mean_val = np.mean(stack, axis=0)
+        std_val = np.std(stack, axis=0)
+
+        # चमकीला (mean > 170) और स्थिर (std < 35) हिस्सा चुनें
+        roi_mask = ((mean_val > 170) & (std_val < 35)).astype(np.uint8) * 255
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+        roi_mask = cv2.dilate(roi_mask, kernel, iterations=2)
+
+        full_mask = np.zeros((height, width), np.uint8)
+        full_mask[y1:height, x1:width] = roi_mask
+        return full_mask
+
+    def _process_video_worker(self):
+        try:
+            cap = cv2.VideoCapture(self.video_path)
+            if not cap.isOpened():
+                self.set_status("Could not open video file.")
+                return
+
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+
+            mask = self._detect_corner_mask(cap, width, height, total)
+            if not np.any(mask):
+                self.set_status("No static bright corner region detected.")
+                cap.release()
+                return
+
+            folder = (
+                Path("/storage/emulated/0/Movies/FlowCleanAI")
+                if platform == "android"
+                else Path(self.user_data_dir) / "exports"
+            )
+            folder.mkdir(parents=True, exist_ok=True)
+            dest = folder / (Path(self.video_path).stem + "_cleaned.mp4")
+
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            out = cv2.VideoWriter(str(dest), fourcc, fps, (width, height))
+            flag = cv2.INPAINT_NS if self.method == "ns" else cv2.INPAINT_TELEA
+
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            done = 0
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                cleaned = cv2.inpaint(frame, mask, 5, flag)
+                out.write(cleaned)
+                done += 1
+                if done == 1 or done % 5 == 0 or done == total:
+                    self.set_status(
+                        f"Processing frame {done}/{total if total else '?'}..."
+                    )
+
+            cap.release()
+            out.release()
+            self.set_status(f"Video saved (no audio): {dest.name}\n{dest}")
+        except Exception as e:
+            self.set_status(f"Video error: {e}")
+        finally:
+            self.processing = False
+
+
+if __name__ == "__main__":
+    SmartInpainting().run()
