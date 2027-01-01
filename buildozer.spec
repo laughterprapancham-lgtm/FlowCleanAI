@@ -9,8 +9,8 @@ requirements = python3,kivy==2.3.0,pillow,plyer,numpy,opencv
 orientation = portrait
 fullscreen = 0
 android.api = 32
-android.minapi = 23
-android.ndk = 25b
+android.minapi = 24
+android.ndk = 28c
 android.build_tools_version = 33.0.2
 android.permissions = READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE
 android.accept_sdk_license = True
@@ -19,4 +19,3 @@ p4a.bootstrap = sdl2
 [buildozer]
 log_level = 2
 warn_on_root = 1
-android.ndk = 28c
