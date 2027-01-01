@@ -11,6 +11,7 @@ fullscreen = 0
 android.api = 32
 android.minapi = 23
 android.ndk = 25b
+android.build_tools_version = 33.0.2
 android.permissions = READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE
 android.accept_sdk_license = True
 android.archs = arm64-v8a
