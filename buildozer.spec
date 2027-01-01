@@ -1,11 +1,11 @@
- [app]
-title = Image Cropper
-package.name = imagecropper
+[app]
+title = FlowCleanAI Smart Inpainting
+package.name = flowcleanai
 package.domain = com.flowcleanai
 source.dir = .
 source.include_exts = py,png,jpg,jpeg,kv
-version = 1.0.0
-requirements = python3,kivy==2.3.0,pillow,plyer
+version = 1.1.0
+requirements = python3,kivy==2.3.0,pillow,plyer,numpy,opencv
 orientation = portrait
 fullscreen = 0
 android.api = 32
