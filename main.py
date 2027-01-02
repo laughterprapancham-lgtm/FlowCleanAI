@@ -1091,7 +1091,7 @@ class SmartInpainting(App):
 
     def _encode_video_android(self, next_frame, destination, width, height, fps):
         """Encode BGR frames as MP4/H.264 with Android's native MediaCodec."""
-        from jnius import autoclass, jarray
+        from jnius import autoclass
         MediaCodec = autoclass("android.media.MediaCodec")
         MediaFormat = autoclass("android.media.MediaFormat")
         MediaMuxer = autoclass("android.media.MediaMuxer")
@@ -1130,7 +1130,9 @@ class SmartInpainting(App):
                             if len(raw) > input_buffer.capacity():
                                 raise RuntimeError("Encoded frame exceeds Android codec input buffer capacity.")
                             signed = [v if v < 128 else v - 256 for v in raw]
-                            input_buffer.put(jarray('b', signed))
+                            # PyJNIus automatically converts a Python integer sequence to Java byte[].
+                            # Values are signed to preserve the raw YUV byte bit patterns.
+                            input_buffer.put(signed)
                             pts = int(frame_count * 1000000.0 / max(1.0, float(fps)))
                             codec.queueInputBuffer(input_index, 0, len(raw), pts, 0)
                             frame_count += 1
