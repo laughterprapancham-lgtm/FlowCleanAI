@@ -70,22 +70,36 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
         raise ValueError("Could not confidently match the Flow/Gemini sparkle in the expected corner. No output was created.")
 
     b = np.median(np.array(boxes,dtype=np.float32),axis=0)
-    # Keep the repair footprint tight around the diamond, extending upward
-    # only enough to cover the small droplet. Narrow side margins preserve fabric.
-    pad_x = max(4, round(min(width,height)*0.004))
-    pad_top = max(18, round(min(width,height)*0.018))
-    pad_bottom = max(4, round(min(width,height)*0.004))
-    l = max(0,int(b[0])-pad_x)
-    t = max(0,int(b[1])-pad_top)
-    r = min(width,int(b[2])+pad_x)
-    bot = min(height,int(b[3])+pad_bottom)
+    # Use the actual sparkle silhouette instead of a solid rectangle.
+    # This keeps most nearby fabric pixels untouched and reduces visible patching.
+    anchor_x = int((b[0]+b[2])/2)
+    anchor_y = int((b[1]+b[3])/2)
+    roi_pad_x = max(18, round(min(width,height)*0.025))
+    roi_pad_y = max(24, round(min(width,height)*0.035))
+    cl, ct = max(0,anchor_x-roi_pad_x), max(0,anchor_y-roi_pad_y)
+    cr, cb = min(width,anchor_x+roi_pad_x), min(height,anchor_y+roi_pad_y)
+    context = max(18, round(min(width,height)*0.025))
 
-    # Inpaint only a small crop around the complete watermark, not the full frame.
-    context = max(18, pad_x*2)
-    cl, ct = max(0,l-context), max(0,t-context)
-    cr, cb = min(width,r+context), min(height,bot+context)
-    crop_mask = np.zeros((cb-ct,cr-cl),np.uint8)
-    crop_mask[t-ct:bot-ct,l-cl:r-cl] = 255
+    def build_frame_mask(frame):
+        roi = frame[ct:cb,cl:cr]
+        gray = cv2.cvtColor(roi,cv2.COLOR_BGR2GRAY)
+        binary = cv2.inRange(gray,55,255)
+        binary = cv2.morphologyEx(binary,cv2.MORPH_OPEN,np.ones((2,2),np.uint8))
+        contours,_ = cv2.findContours(binary,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+        mask = np.zeros((cb-ct,cr-cl),np.uint8)
+        for contour in contours:
+            x,y,cw,ch = cv2.boundingRect(contour)
+            area = cv2.contourArea(contour)
+            cx,cy = cl+x+cw/2,ct+y+ch/2
+            # Main four-point sparkle: retain its irregular contour, not its box.
+            if 250 <= area <= 3000 and abs(cx-anchor_x) <= 14 and abs(cy-anchor_y) <= 16:
+                cv2.drawContours(mask,[contour],-1,255,-1)
+            # Optional small droplet immediately above the sparkle.
+            elif 8 <= area < 250 and abs(cx-anchor_x) <= 9 and anchor_y-34 <= cy < anchor_y-12:
+                cv2.drawContours(mask,[contour],-1,255,-1)
+        # Expand just beyond the translucent edge to avoid a faint logo outline.
+        mask = cv2.dilate(mask,np.ones((7,7),np.uint8),iterations=1)
+        return mask
 
     temp = output_video + ".silent.mp4"
     writer = cv2.VideoWriter(temp,cv2.VideoWriter_fourcc(*"mp4v"),fps,(width,height))
@@ -101,7 +115,14 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
             if not ok:
                 break
             crop = frame[ct:cb,cl:cr]
-            repaired_crop = cv2.inpaint(crop,crop_mask,3,cv2.INPAINT_TELEA)
+            frame_mask = build_frame_mask(frame)
+            if cv2.countNonZero(frame_mask) == 0:
+                # Conservative fallback if a frame's logo edge is too faint to segment.
+                frame_mask = np.zeros((cb-ct,cr-cl),np.uint8)
+                lx = max(0,int(b[0])-cl-3); rx = min(cr-cl,int(b[2])-cl+3)
+                ty = max(0,int(b[1])-ct-3); by = min(cb-ct,int(b[3])-ct+3)
+                frame_mask[ty:by,lx:rx] = 255
+            repaired_crop = cv2.inpaint(crop,frame_mask,3,cv2.INPAINT_TELEA)
             frame[ct:cb,cl:cr] = repaired_crop
             writer.write(frame)
             processed += 1
