@@ -8,28 +8,34 @@ import numpy as np
 import imageio_ffmpeg
 
 def _candidate(frame, width, height):
+    # The supplied Flow sparkle is a translucent grey mark, not pure white.
+    # Detect it by its compact near-square silhouette in the known lower-right zone.
     tx, ty = width * 0.835, height * 0.905
     half_w, half_h = width * 0.095, height * 0.085
     x0, x1 = max(0, int(tx-half_w)), min(width, int(tx+half_w))
     y0, y1 = max(0, int(ty-half_h)), min(height, int(ty+half_h))
     roi = frame[y0:y1, x0:x1]
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    binary = cv2.inRange(hsv, np.array([0,0,190],np.uint8), np.array([180,100,255],np.uint8))
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    # On the supplied clip the translucent logo peaks around grey 90;
+    # the previous threshold of 190 made detection impossible.
+    binary = cv2.inRange(gray, 55, 255)
     binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((2,2),np.uint8))
     contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     best = None
     for c in contours:
-        x,y,w,h = cv2.boundingRect(c)
+        x, y, w, h = cv2.boundingRect(c)
         area = cv2.contourArea(c)
-        if not (5 <= area <= max(500, width*height*0.000035)):
-            continue
-        cx,cy = x0+x+w/2, y0+y+h/2
+        cx, cy = x0+x+w/2, y0+y+h/2
         dist = ((cx-tx)/width)**2 + ((cy-ty)/height)**2
-        if dist > 0.0018:
+        ratio = w / max(1, h)
+        # Reject broad scene highlights; the Flow sparkle is a compact near-square mark.
+        if not (20 <= w <= 90 and 20 <= h <= 90 and 350 <= area <= 2500):
             continue
-        score = dist + abs((w/max(1,h))-1.0)*0.0002
+        if not (0.65 <= ratio <= 1.35 and dist < 0.0005):
+            continue
+        score = dist + abs(ratio-1.0)*0.0001
         if best is None or score < best[0]:
-            best = (score, (x0+x,y0+y,x0+x+w,y0+y+h))
+            best = (score, (x0+x, y0+y, x0+x+w, y0+y+h))
     return best[1] if best else None
 
 def clean_video_auto(input_video, output_video, progress_callback=None):
