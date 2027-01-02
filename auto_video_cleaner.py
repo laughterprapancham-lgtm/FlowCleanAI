@@ -76,8 +76,8 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
     anchor_y = int((b[1]+b[3])/2)
     # A wider context window gives optical flow enough real fabric/background
     # structure to align clean pixels into the watermark region.
-    roi_pad_x = max(95, round(width*0.13))
-    roi_pad_y = max(110, round(height*0.09))
+    roi_pad_x = max(72, round(width*0.10))
+    roi_pad_y = max(82, round(height*0.065))
     cl, ct = max(0,anchor_x-roi_pad_x), max(0,anchor_y-roi_pad_y)
     cr, cb = min(width,anchor_x+roi_pad_x), min(height,anchor_y+roi_pad_y)
     context = max(18, round(min(width,height)*0.025))
@@ -134,7 +134,7 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
         # Reconstruct the logo area from several clean frames on both sides.
         # Multiple temporal donors reduce the chance of copying a moving object
         # or a single bad optical-flow estimate into the repair.
-        offsets = (-9, -6, -3, 3, 6, 9)
+        offsets = (-3, 3)
         current_crop = current_original[ct:cb,cl:cr]
         cur_gray = cv2.cvtColor(current_crop,cv2.COLOR_BGR2GRAY)
         h,w = cur_gray.shape
@@ -153,7 +153,7 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
             donor_mask = build_frame_mask(donor)
             donor_gray = cv2.cvtColor(donor_crop,cv2.COLOR_BGR2GRAY)
             flow = cv2.calcOpticalFlowFarneback(
-                cur_gray,donor_gray,None,0.5,3,19,3,5,1.1,0
+                cur_gray,donor_gray,None,0.5,2,13,2,5,1.1,0
             )
             map_x = gx + flow[:,:,0]
             map_y = gy + flow[:,:,1]
