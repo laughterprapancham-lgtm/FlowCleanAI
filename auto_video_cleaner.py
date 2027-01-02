@@ -153,6 +153,7 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
     previous = None
     try:
         while ok:
+            current_original = current.copy()
             neighbors = []
             if previous is not None:
                 neighbors.append(previous)
@@ -166,7 +167,7 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
             processed += 1
             if progress_callback and (processed % max(1,count//40) == 0 or processed == count):
                 progress_callback(8+int(78*processed/max(1,count)),f"Temporal repair: {processed}/{count} frames")
-            previous = current
+            previous = current_original
             current = next_frame
             ok = ok_next
             if ok:
