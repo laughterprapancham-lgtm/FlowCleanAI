@@ -74,8 +74,8 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
     # This keeps most nearby fabric pixels untouched and reduces visible patching.
     anchor_x = int((b[0]+b[2])/2)
     anchor_y = int((b[1]+b[3])/2)
-    roi_pad_x = max(18, round(min(width,height)*0.025))
-    roi_pad_y = max(24, round(min(width,height)*0.035))
+    roi_pad_x = max(34, round(min(width,height)*0.05))
+    roi_pad_y = max(42, round(min(width,height)*0.06))
     cl, ct = max(0,anchor_x-roi_pad_x), max(0,anchor_y-roi_pad_y)
     cr, cb = min(width,anchor_x+roi_pad_x), min(height,anchor_y+roi_pad_y)
     context = max(18, round(min(width,height)*0.025))
