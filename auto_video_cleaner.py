@@ -117,12 +117,9 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
             lx = max(0,int(b[0])-cl-3); rx = min(cr-cl,int(b[2])-cl+3)
             ty = max(0,int(b[1])-ct-3); by = min(cb-ct,int(b[3])-ct+3)
             mask[ty:by,lx:rx] = 255
-        # Blend two inpainters: Telea keeps local gradients, while
-        # Navier-Stokes often continues dark fabric/background structure.
-        # This reduces the smooth "sticker patch" left by Telea alone.
-        telea = cv2.inpaint(crop,mask,3,cv2.INPAINT_TELEA)
-        ns = cv2.inpaint(crop,mask,5,cv2.INPAINT_NS)
-        repaired = cv2.addWeighted(telea,0.38,ns,0.62,0.0)
+        # Fast single-pass inpainting keeps the original processing speed.
+        # A soft edge blend reduces the visible boundary without optical-flow passes.
+        repaired = cv2.inpaint(crop,mask,3,cv2.INPAINT_TELEA)
         # Feather the repair boundary without restoring logo pixels in its centre.
         alpha = cv2.GaussianBlur(mask,(9,9),2.2).astype(np.float32)/255.0
         alpha = np.clip(alpha,0.0,1.0)[...,None]
@@ -130,82 +127,14 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
                            repaired.astype(np.float32)*alpha,0,255).astype(np.uint8)
         return crop, mask, repaired
 
-    def temporal_refine(current_original, current_repaired, current_mask, frame_index, donor_cap):
-        # Reconstruct the logo area from several clean frames on both sides.
-        # Multiple temporal donors reduce the chance of copying a moving object
-        # or a single bad optical-flow estimate into the repair.
-        offsets = (-3, 3)
-        current_crop = current_original[ct:cb,cl:cr]
-        cur_gray = cv2.cvtColor(current_crop,cv2.COLOR_BGR2GRAY)
-        h,w = cur_gray.shape
-        gx,gy = np.meshgrid(np.arange(w,dtype=np.float32),np.arange(h,dtype=np.float32))
-        candidates = []
-        valid_masks = []
-        for offset in offsets:
-            donor_index = frame_index + offset
-            if donor_index < 0 or donor_index >= count:
-                continue
-            donor_cap.set(cv2.CAP_PROP_POS_FRAMES,donor_index)
-            ok_donor, donor = donor_cap.read()
-            if not ok_donor:
-                continue
-            donor_crop = donor[ct:cb,cl:cr].copy()
-            donor_mask = build_frame_mask(donor)
-            donor_gray = cv2.cvtColor(donor_crop,cv2.COLOR_BGR2GRAY)
-            flow = cv2.calcOpticalFlowFarneback(
-                cur_gray,donor_gray,None,0.5,2,13,2,5,1.1,0
-            )
-            map_x = gx + flow[:,:,0]
-            map_y = gy + flow[:,:,1]
-            aligned = cv2.remap(donor_crop,map_x,map_y,cv2.INTER_LINEAR,
-                                borderMode=cv2.BORDER_REFLECT)
-            source_mask = cv2.remap(donor_mask,map_x,map_y,cv2.INTER_NEAREST,
-                                    borderMode=cv2.BORDER_CONSTANT,borderValue=255)
-            candidates.append(aligned.astype(np.float32))
-            valid_masks.append(source_mask == 0)
-        if not candidates or cv2.countNonZero(current_mask) == 0:
-            return current_repaired
-        stack = np.stack(candidates,axis=0)
-        valid_stack = np.stack(valid_masks,axis=0)
-        refined = current_repaired.copy()
-        # Vectorized donor selection avoids a Python loop over every watermark
-        # pixel on every frame (a major CPU bottleneck on the free Render tier).
-        if len(candidates) >= 2:
-            both = valid_stack[0] & valid_stack[1]
-            only_first = valid_stack[0] & ~valid_stack[1]
-            only_second = valid_stack[1] & ~valid_stack[0]
-            temporal = np.zeros_like(current_repaired)
-            temporal[both] = ((stack[0][both] + stack[1][both]) * 0.5).astype(np.uint8)
-            temporal[only_first] = stack[0][only_first].astype(np.uint8)
-            temporal[only_second] = stack[1][only_second].astype(np.uint8)
-            has_sample = both | only_first | only_second
-        else:
-            has_sample = valid_stack[0]
-            temporal = stack[0].astype(np.uint8)
-        use = (current_mask > 0) & has_sample
-        refined[use] = temporal[use]
-        # Blend the recovered temporal texture with the inpainted fallback only
-        # at the repair boundary. Keep the centre driven by clean donor pixels.
-        alpha = cv2.GaussianBlur(current_mask,(5,5),1.1).astype(np.float32)/255.0
-        alpha = np.clip(alpha,0.0,1.0)[...,None]
-        return np.clip(current_repaired.astype(np.float32)*(1.0-alpha) +
-                       refined.astype(np.float32)*alpha,0,255).astype(np.uint8)
 
     processed = 0
     cap.set(cv2.CAP_PROP_POS_FRAMES,0)
     ok, current = cap.read()
     ok_next, next_frame = cap.read()
-    previous = None
-    donor_cap = cv2.VideoCapture(input_video)
-    if not donor_cap.isOpened():
-        cap.release()
-        writer.release()
-        raise RuntimeError("Could not open video for temporal texture recovery.")
     try:
         while ok:
-            current_original = current.copy()
             crop, frame_mask, repaired_crop = clean_crop(current)
-            repaired_crop = temporal_refine(current_original,repaired_crop,frame_mask,processed,donor_cap)
             current[ct:cb,cl:cr] = repaired_crop
             writer.write(current)
             processed += 1
@@ -220,7 +149,6 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
                 ok_next = False
     finally:
         cap.release()
-        donor_cap.release()
         writer.release()
 
     if processed < 1 or not os.path.exists(temp) or os.path.getsize(temp) < 1000:
