@@ -139,8 +139,7 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
             writer.write(current)
             processed += 1
             if progress_callback and (processed % max(1,count//40) == 0 or processed == count):
-                progress_callback(8+int(78*processed/max(1,count)),f"Temporal repair: {processed}/{count} frames")
-            previous = current_original
+                progress_callback(8+int(78*processed/max(1,count)),f"Fast cleanup: {processed}/{count} frames")
             current = next_frame
             ok = ok_next
             if ok:
