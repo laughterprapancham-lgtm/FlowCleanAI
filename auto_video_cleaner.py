@@ -3,43 +3,53 @@ import numpy as np
 import subprocess
 import os
 
-def auto_detect_corner_mask(cap, num_samples=15, corner_ratio_w=0.22, corner_ratio_h=0.14):
+def auto_detect_corner_mask(cap, num_samples=10, corner_ratio_w=0.32, corner_ratio_h=0.22):
+    """Fast temporal consensus over <=10 downscaled frames in lower-right ROI."""
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    if width < 2 or height < 2:
+        return np.zeros((max(1, height), max(1, width)), dtype=np.uint8)
 
-    x_start = int(width * (1 - corner_ratio_w))
-    y_start = int(height * (1 - corner_ratio_h))
-
-    step = max(1, total_frames // num_samples)
-    rois = []
-
-    for i in range(0, total_frames, step):
-        cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+    scale = min(1.0, 720.0 / max(width, height))
+    sw, sh = max(1, int(width * scale)), max(1, int(height * scale))
+    x_start, y_start = int(sw * (1 - corner_ratio_w)), int(sh * (1 - corner_ratio_h))
+    count = min(num_samples, total_frames) if total_frames > 0 else num_samples
+    indices = np.unique(np.linspace(0, max(0, total_frames - 1), max(1, count), dtype=int)) if total_frames > 0 else range(count)
+    samples = []
+    for idx in indices:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
         ret, frame = cap.read()
-        if not ret:
-            break
-        roi = frame[y_start:height, x_start:width]
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        rois.append(gray.astype(np.float32))
-        if len(rois) >= num_samples:
-            break
-
-    if not rois:
+        if not ret or frame is None:
+            continue
+        small = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA) if frame.shape[1] != sw or frame.shape[0] != sh else frame
+        samples.append(cv2.cvtColor(small[y_start:sh, x_start:sw], cv2.COLOR_BGR2GRAY))
+    if len(samples) < 4:
         return np.zeros((height, width), dtype=np.uint8)
 
-    median_roi = np.median(rois, axis=0)
-    std_roi = np.std(rois, axis=0)
-
-    brightness_thresh = np.percentile(median_roi, 88)
-    mask_roi = ((median_roi > brightness_thresh) & (std_roi < 25)).astype(np.uint8) * 255
-
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    mask_roi = cv2.dilate(mask_roi, kernel, iterations=2)
-
-    full_mask = np.zeros((height, width), dtype=np.uint8)
-    full_mask[y_start:height, x_start:width] = mask_roi
-    return full_mask
+    stack = np.stack(samples).astype(np.float32)
+    median = np.median(stack, axis=0).astype(np.uint8)
+    mean = np.mean(stack, axis=0)
+    std = np.std(stack, axis=0)
+    blur = cv2.GaussianBlur(median, (0, 0), 1.2)
+    edges = cv2.absdiff(median, blur)
+    candidate = ((mean >= 168) & (std <= 30) & (edges >= 2) & (edges <= 82)).astype(np.uint8) * 255
+    candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=1)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(candidate, 8)
+    rh, rw = candidate.shape
+    roi_mask = np.zeros((rh, rw), dtype=np.uint8)
+    min_area, max_area = max(4, int(rw * rh * 0.00002)), max(5, int(rw * rh * 0.02))
+    for k in range(1, n):
+        x, y, w, h, area = map(int, stats[k])
+        aspect = w / max(1.0, float(h))
+        if min_area <= area <= max_area and 2 <= w <= rw * .35 and 2 <= h <= rh * .35 and .18 <= aspect <= 5.5:
+            roi_mask[labels == k] = 255
+    if not np.any(roi_mask):
+        return np.zeros((height, width), dtype=np.uint8)
+    small_mask = np.zeros((sh, sw), dtype=np.uint8)
+    small_mask[y_start:sh, x_start:sw] = cv2.dilate(roi_mask, np.ones((5, 5), np.uint8), iterations=1)
+    return cv2.resize(small_mask, (width, height), interpolation=cv2.INTER_NEAREST)
 
 
 def clean_video_auto(input_video, output_video):
@@ -62,7 +72,17 @@ def clean_video_auto(input_video, output_video):
         ret, frame = cap.read()
         if not ret:
             break
-        cleaned_frame = cv2.inpaint(frame, mask, inpaintRadius=4, flags=cv2.INPAINT_TELEA)
+        if np.any(mask):
+            x, y, w, h = cv2.boundingRect((mask > 0).astype(np.uint8))
+            pad = max(12, int(max(w, h) * 0.35))
+            x0, y0 = max(0, x-pad), max(0, y-pad)
+            x1, y1 = min(width, x+w+pad), min(height, y+h+pad)
+            cleaned_frame = frame.copy()
+            cleaned_frame[y0:y1, x0:x1] = cv2.inpaint(
+                frame[y0:y1, x0:x1], mask[y0:y1, x0:x1],
+                inpaintRadius=4, flags=cv2.INPAINT_TELEA)
+        else:
+            cleaned_frame = frame
         out.write(cleaned_frame)
 
     cap.release()
