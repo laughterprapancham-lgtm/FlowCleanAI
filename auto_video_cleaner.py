@@ -70,12 +70,11 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
         raise ValueError("Could not confidently match the Flow/Gemini sparkle in the expected corner. No output was created.")
 
     b = np.median(np.array(boxes,dtype=np.float32),axis=0)
-    # The Flow logo has two visible parts: a small upper droplet and a
-    # larger four-point sparkle below it. The detector often locks onto the
-    # lower diamond, so extend the repair mask upward to cover the full mark.
-    pad_x = max(12, round(min(width,height)*0.018))
-    pad_top = max(28, round(min(width,height)*0.035))
-    pad_bottom = max(12, round(min(width,height)*0.016))
+    # Keep the repair footprint tight around the diamond, extending upward
+    # only enough to cover the small droplet. Narrow side margins preserve fabric.
+    pad_x = max(4, round(min(width,height)*0.004))
+    pad_top = max(18, round(min(width,height)*0.018))
+    pad_bottom = max(4, round(min(width,height)*0.004))
     l = max(0,int(b[0])-pad_x)
     t = max(0,int(b[1])-pad_top)
     r = min(width,int(b[2])+pad_x)
