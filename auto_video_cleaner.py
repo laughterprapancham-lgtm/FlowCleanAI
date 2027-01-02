@@ -118,32 +118,44 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
         repaired = cv2.inpaint(crop,mask,3,cv2.INPAINT_TELEA)
         return crop, mask, repaired
 
-    def temporal_refine(current_repaired, current_mask, neighbor_frames):
-        # Align tiny neighboring crops to the current frame using dense optical flow.
-        # The neighbors are independently inpainted first, so their watermark never
-        # gets copied back into the current frame.
-        candidates = [current_repaired]
+    def temporal_refine(current_original, current_repaired, current_mask, neighbor_frames):
+        # Use ORIGINAL neighboring pixels, not independently inpainted pixels.
+        # Motion can move clean fabric/background into the fixed watermark area.
+        # Warp each neighbor toward the current frame, then reject samples whose
+        # source coordinate still intersects that neighbor's watermark mask.
+        candidates = []
+        valid_masks = []
         cur_gray = cv2.cvtColor(current_repaired,cv2.COLOR_BGR2GRAY)
+        h,w = cur_gray.shape
+        gx,gy = np.meshgrid(np.arange(w,dtype=np.float32),np.arange(h,dtype=np.float32))
         for neighbor in neighbor_frames:
-            _, neighbor_mask, neighbor_repaired = clean_crop(neighbor)
-            nei_gray = cv2.cvtColor(neighbor_repaired,cv2.COLOR_BGR2GRAY)
+            neighbor_crop = neighbor[ct:cb,cl:cr].copy()
+            neighbor_mask = build_frame_mask(neighbor)
+            if cv2.countNonZero(neighbor_mask) == 0:
+                neighbor_mask = current_mask.copy()
+            nei_gray = cv2.cvtColor(neighbor_crop,cv2.COLOR_BGR2GRAY)
             flow = cv2.calcOpticalFlowFarneback(
-                cur_gray,nei_gray,None,0.5,2,15,2,5,1.1,0
+                cur_gray,nei_gray,None,0.5,3,17,3,5,1.1,0
             )
-            h,w = cur_gray.shape
-            gx,gy = np.meshgrid(np.arange(w,dtype=np.float32),np.arange(h,dtype=np.float32))
             map_x = gx + flow[:,:,0]
             map_y = gy + flow[:,:,1]
-            aligned = cv2.remap(neighbor_repaired,map_x,map_y,cv2.INTER_LINEAR,
+            aligned = cv2.remap(neighbor_crop,map_x,map_y,cv2.INTER_LINEAR,
                                 borderMode=cv2.BORDER_REPLICATE)
+            warped_mask = cv2.remap(neighbor_mask,map_x,map_y,cv2.INTER_NEAREST,
+                                    borderMode=cv2.BORDER_CONSTANT,borderValue=255)
+            valid = (warped_mask == 0).astype(np.uint8) * 255
             candidates.append(aligned)
-        if len(candidates) < 2 or cv2.countNonZero(current_mask) == 0:
+            valid_masks.append(valid)
+        if not candidates or cv2.countNonZero(current_mask) == 0:
             return current_repaired
-        temporal = np.median(np.stack(candidates,axis=0),axis=0).astype(np.uint8)
-        # Blend only inside the logo mask; untouched crop pixels remain bit-identical.
+        stack = np.stack(candidates,axis=0).astype(np.float32)
+        valid_stack = np.stack(valid_masks,axis=0) > 0
+        # Per-pixel median only from motion-aligned, watermark-free source samples.
         refined = current_repaired.copy()
-        m = current_mask > 0
-        refined[m] = cv2.addWeighted(current_repaired,0.35,temporal,0.65,0)[m]
+        for yy,xx in zip(*np.where(current_mask > 0)):
+            samples = stack[valid_stack[:,yy,xx],yy,xx]
+            if len(samples):
+                refined[yy,xx] = np.median(samples,axis=0).astype(np.uint8)
         return refined
 
     processed = 0
@@ -161,7 +173,7 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
                 neighbors.append(next_frame)
             crop, frame_mask, repaired_crop = clean_crop(current)
             if neighbors:
-                repaired_crop = temporal_refine(repaired_crop,frame_mask,neighbors)
+                repaired_crop = temporal_refine(current_original,repaired_crop,frame_mask,neighbors)
             current[ct:cb,cl:cr] = repaired_crop
             writer.write(current)
             processed += 1
