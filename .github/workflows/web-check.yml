@@ -1,0 +1,36 @@
+name: Web app validation
+on:
+  push:
+    branches:
+      - rebuild/flow-watermark-cleaner-v2
+    paths:
+      - "app.py"
+      - "auto_video_cleaner.py"
+      - "requirements.txt"
+      - "Dockerfile"
+      - ".github/workflows/web-check.yml"
+  workflow_dispatch:
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Compile Python
+        run: python -m py_compile app.py auto_video_cleaner.py
+      - name: Check Flask health route
+        run: |
+          python - <<'PY'
+          import app
+          client = app.app.test_client()
+          response = client.get('/health')
+          assert response.status_code == 200, response.data
+          assert response.json.get('status') == 'ok'
+          print('Flask health route passed')
+          PY
