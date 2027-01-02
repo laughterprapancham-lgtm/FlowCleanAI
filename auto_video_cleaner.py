@@ -168,12 +168,22 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
         stack = np.stack(candidates,axis=0)
         valid_stack = np.stack(valid_masks,axis=0)
         refined = current_repaired.copy()
-        for yy,xx in zip(*np.where(current_mask > 0)):
-            samples = stack[valid_stack[:,yy,xx],yy,xx]
-            if len(samples) >= 2:
-                refined[yy,xx] = np.median(samples,axis=0).astype(np.uint8)
-            elif len(samples) == 1:
-                refined[yy,xx] = samples[0].astype(np.uint8)
+        # Vectorized donor selection avoids a Python loop over every watermark
+        # pixel on every frame (a major CPU bottleneck on the free Render tier).
+        if len(candidates) >= 2:
+            both = valid_stack[0] & valid_stack[1]
+            only_first = valid_stack[0] & ~valid_stack[1]
+            only_second = valid_stack[1] & ~valid_stack[0]
+            temporal = np.zeros_like(current_repaired)
+            temporal[both] = ((stack[0][both] + stack[1][both]) * 0.5).astype(np.uint8)
+            temporal[only_first] = stack[0][only_first].astype(np.uint8)
+            temporal[only_second] = stack[1][only_second].astype(np.uint8)
+            has_sample = both | only_first | only_second
+        else:
+            has_sample = valid_stack[0]
+            temporal = stack[0].astype(np.uint8)
+        use = (current_mask > 0) & has_sample
+        refined[use] = temporal[use]
         # Blend the recovered temporal texture with the inpainted fallback only
         # at the repair boundary. Keep the centre driven by clean donor pixels.
         alpha = cv2.GaussianBlur(current_mask,(5,5),1.1).astype(np.float32)/255.0
