@@ -14,7 +14,8 @@ function rebuild(){mc.clearRect(0,0,m.width,m.height);for(let s of strokes){mc.l
 undo.onclick=()=>{strokes.pop();rebuild()};clear.onclick=()=>{strokes=[];rebuild()};
 repair.onclick=async()=>{if(!src)return;status.textContent='Repairing…';let fd=new FormData();fd.append('image',await(await fetch(src.src)).blob(),'source.png');fd.append('mask',await(await fetch(m.toDataURL())).blob(),'mask.png');fd.append('method',method.value);fd.append('radius',r.value);let res=await fetch('/inpaint',{method:'POST',body:fd});if(!res.ok){status.textContent=await res.text();return}result=new Image();result.onload=()=>{draw();status.textContent='Repair preview ready. Download PNG to save.'};result.src=URL.createObjectURL(await res.blob())};
 save.onclick=()=>{if(!result){status.textContent='Run Smart Repair first.';return}let a=document.createElement('a');a.href=result.src;a.download='flowclean_repaired.png';a.click()};
-</script></body></html>"""
+</script><hr><h2>GEMINI / FLOW VIDEO CLEANER</h2><p>Upload a video you own. Detection currently uses a fast lower-right persistent-mark heuristic.</p><form id="vf"><input id="video" type="file" accept="video/*" required><button type="submit">AUTO CLEAN VIDEO</button></form><p id="vstatus" class="muted">Ready.</p><script>
+document.getElementById('vf').onsubmit=async e=>{e.preventDefault();const f=document.getElementById('video').files[0];if(!f)return;const st=document.getElementById('vstatus');st.textContent='Uploading and processing… keep this page open.';const fd=new FormData();fd.append('video',f);try{const res=await fetch('/auto-clean-video',{method:'POST',body:fd});if(!res.ok){st.textContent=await res.text();return;}const blob=await res.blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='flowclean_cleaned.mp4';a.click();st.textContent='Finished. Download started.';}catch(err){st.textContent='Processing failed: '+err.message;}};</script></body></html>"""
 @app.get("/")
 def home(): return render_template_string(PAGE)
 @app.post("/inpaint")
@@ -42,12 +43,25 @@ from auto_video_cleaner import clean_video_auto
 @app.route("/auto-clean-video", methods=["POST"])
 def auto_clean_video_route():
     video_file = request.files.get("video")
-    if not video_file:
-        return {"error": "No video uploaded"}, 400
-
+    if not video_file or not video_file.filename:
+        return "Choose a video file first.", 400
+    suffix = os.path.splitext(video_file.filename)[1].lower()
+    if suffix not in {".mp4", ".mov", ".mkv", ".avi", ".webm", ".3gp"}:
+        return "Unsupported video format.", 400
     with tempfile.TemporaryDirectory() as tmpdir:
-        in_path = os.path.join(tmpdir, "input.mp4")
+        in_path = os.path.join(tmpdir, "input" + suffix)
         out_path = os.path.join(tmpdir, "output_clean.mp4")
-        video_file.save(in_path)
-        clean_video_auto(in_path, out_path)
-        return send_file(out_path, as_attachment=True, download_name="cleaned_video.mp4")
+        try:
+            video_file.save(in_path)
+            if os.path.getsize(in_path) <= 0:
+                return "Uploaded video is empty.", 400
+            clean_video_auto(in_path, out_path)
+            if not os.path.isfile(out_path) or os.path.getsize(out_path) <= 0:
+                return "Cleaner did not produce a valid output video.", 500
+            with open(out_path, "rb") as output:
+                payload = output.read()
+            return send_file(BytesIO(payload), mimetype="video/mp4",
+                             as_attachment=True, download_name="flowclean_cleaned.mp4")
+        except Exception as exc:
+            app.logger.exception("Video cleaning failed")
+            return "Video processing failed: " + str(exc), 500
