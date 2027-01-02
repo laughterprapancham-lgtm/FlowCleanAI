@@ -125,8 +125,7 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
         # source coordinate still intersects that neighbor's watermark mask.
         candidates = []
         valid_masks = []
-        cur_gray = cv2.cvtColor(current_repaired,cv2.COLOR_BGR2GRAY)
-        h,w = cur_gray.shape
+        # Estimate motion from the untouched current frame. Using the repaired\n        # frame here biases optical flow around the inpainted logo and creates\n        # doubled/soft texture in the reconstructed patch.\n        current_crop = current_original[ct:cb,cl:cr]\n        cur_gray = cv2.cvtColor(current_crop,cv2.COLOR_BGR2GRAY)\n        h,w = cur_gray.shape
         gx,gy = np.meshgrid(np.arange(w,dtype=np.float32),np.arange(h,dtype=np.float32))
         for neighbor in neighbor_frames:
             neighbor_crop = neighbor[ct:cb,cl:cr].copy()
