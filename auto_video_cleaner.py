@@ -115,7 +115,17 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
             lx = max(0,int(b[0])-cl-3); rx = min(cr-cl,int(b[2])-cl+3)
             ty = max(0,int(b[1])-ct-3); by = min(cb-ct,int(b[3])-ct+3)
             mask[ty:by,lx:rx] = 255
-        repaired = cv2.inpaint(crop,mask,3,cv2.INPAINT_TELEA)
+        # Blend two inpainters: Telea keeps local gradients, while
+        # Navier-Stokes often continues dark fabric/background structure.
+        # This reduces the smooth "sticker patch" left by Telea alone.
+        telea = cv2.inpaint(crop,mask,3,cv2.INPAINT_TELEA)
+        ns = cv2.inpaint(crop,mask,5,cv2.INPAINT_NS)
+        repaired = cv2.addWeighted(telea,0.38,ns,0.62,0.0)
+        # Feather the repair boundary without restoring logo pixels in its centre.
+        alpha = cv2.GaussianBlur(mask,(9,9),2.2).astype(np.float32)/255.0
+        alpha = np.clip(alpha,0.0,1.0)[...,None]
+        repaired = np.clip(crop.astype(np.float32)*(1.0-alpha) +
+                           repaired.astype(np.float32)*alpha,0,255).astype(np.uint8)
         return crop, mask, repaired
 
     def temporal_refine(current_original, current_repaired, current_mask, neighbor_frames):
