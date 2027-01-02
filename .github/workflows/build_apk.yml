@@ -2,7 +2,7 @@ name: Build FlowCleanAI Android APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'rebuild/**']
   workflow_dispatch:
 
 permissions:
@@ -87,6 +87,10 @@ jobs:
         run: |
           rm -rf .buildozer
           rm -rf bin
+
+      - name: Validate Python syntax
+        run: |
+          python -m py_compile main.py
 
       - name: Build debug APK
         run: |
