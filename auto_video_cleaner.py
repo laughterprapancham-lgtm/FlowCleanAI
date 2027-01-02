@@ -74,8 +74,10 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
     # This keeps most nearby fabric pixels untouched and reduces visible patching.
     anchor_x = int((b[0]+b[2])/2)
     anchor_y = int((b[1]+b[3])/2)
-    roi_pad_x = max(34, round(min(width,height)*0.05))
-    roi_pad_y = max(42, round(min(width,height)*0.06))
+    # A wider context window gives optical flow enough real fabric/background
+    # structure to align clean pixels into the watermark region.
+    roi_pad_x = max(95, round(width*0.13))
+    roi_pad_y = max(110, round(height*0.09))
     cl, ct = max(0,anchor_x-roi_pad_x), max(0,anchor_y-roi_pad_y)
     cr, cb = min(width,anchor_x+roi_pad_x), min(height,anchor_y+roi_pad_y)
     context = max(18, round(min(width,height)*0.025))
@@ -128,66 +130,72 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
                            repaired.astype(np.float32)*alpha,0,255).astype(np.uint8)
         return crop, mask, repaired
 
-    def temporal_refine(current_original, current_repaired, current_mask, neighbor_frames):
-        # Use ORIGINAL neighboring pixels, not independently inpainted pixels.
-        # Motion can move clean fabric/background into the fixed watermark area.
-        # Warp each neighbor toward the current frame, then reject samples whose
-        # source coordinate still intersects that neighbor's watermark mask.
-        candidates = []
-        valid_masks = []
-        # Estimate motion from the untouched current frame. Using the repaired
-        # frame here biases optical flow around the inpainted logo and creates
-        # doubled/soft texture in the reconstructed patch.
+    def temporal_refine(current_original, current_repaired, current_mask, frame_index, donor_cap):
+        # Reconstruct the logo area from several clean frames on both sides.
+        # Multiple temporal donors reduce the chance of copying a moving object
+        # or a single bad optical-flow estimate into the repair.
+        offsets = (-9, -6, -3, 3, 6, 9)
         current_crop = current_original[ct:cb,cl:cr]
         cur_gray = cv2.cvtColor(current_crop,cv2.COLOR_BGR2GRAY)
         h,w = cur_gray.shape
         gx,gy = np.meshgrid(np.arange(w,dtype=np.float32),np.arange(h,dtype=np.float32))
-        for neighbor in neighbor_frames:
-            neighbor_crop = neighbor[ct:cb,cl:cr].copy()
-            neighbor_mask = build_frame_mask(neighbor)
-            if cv2.countNonZero(neighbor_mask) == 0:
-                neighbor_mask = current_mask.copy()
-            nei_gray = cv2.cvtColor(neighbor_crop,cv2.COLOR_BGR2GRAY)
+        candidates = []
+        valid_masks = []
+        for offset in offsets:
+            donor_index = frame_index + offset
+            if donor_index < 0 or donor_index >= count:
+                continue
+            donor_cap.set(cv2.CAP_PROP_POS_FRAMES,donor_index)
+            ok_donor, donor = donor_cap.read()
+            if not ok_donor:
+                continue
+            donor_crop = donor[ct:cb,cl:cr].copy()
+            donor_mask = build_frame_mask(donor)
+            donor_gray = cv2.cvtColor(donor_crop,cv2.COLOR_BGR2GRAY)
             flow = cv2.calcOpticalFlowFarneback(
-                cur_gray,nei_gray,None,0.5,3,17,3,5,1.1,0
+                cur_gray,donor_gray,None,0.5,3,19,3,5,1.1,0
             )
             map_x = gx + flow[:,:,0]
             map_y = gy + flow[:,:,1]
-            aligned = cv2.remap(neighbor_crop,map_x,map_y,cv2.INTER_LINEAR,
-                                borderMode=cv2.BORDER_REPLICATE)
-            warped_mask = cv2.remap(neighbor_mask,map_x,map_y,cv2.INTER_NEAREST,
+            aligned = cv2.remap(donor_crop,map_x,map_y,cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_REFLECT)
+            source_mask = cv2.remap(donor_mask,map_x,map_y,cv2.INTER_NEAREST,
                                     borderMode=cv2.BORDER_CONSTANT,borderValue=255)
-            valid = (warped_mask == 0).astype(np.uint8) * 255
-            candidates.append(aligned)
-            valid_masks.append(valid)
+            candidates.append(aligned.astype(np.float32))
+            valid_masks.append(source_mask == 0)
         if not candidates or cv2.countNonZero(current_mask) == 0:
             return current_repaired
-        stack = np.stack(candidates,axis=0).astype(np.float32)
-        valid_stack = np.stack(valid_masks,axis=0) > 0
-        # Per-pixel median only from motion-aligned, watermark-free source samples.
+        stack = np.stack(candidates,axis=0)
+        valid_stack = np.stack(valid_masks,axis=0)
         refined = current_repaired.copy()
         for yy,xx in zip(*np.where(current_mask > 0)):
             samples = stack[valid_stack[:,yy,xx],yy,xx]
-            if len(samples):
+            if len(samples) >= 2:
                 refined[yy,xx] = np.median(samples,axis=0).astype(np.uint8)
-        return refined
+            elif len(samples) == 1:
+                refined[yy,xx] = samples[0].astype(np.uint8)
+        # Blend the recovered temporal texture with the inpainted fallback only
+        # at the repair boundary. Keep the centre driven by clean donor pixels.
+        alpha = cv2.GaussianBlur(current_mask,(5,5),1.1).astype(np.float32)/255.0
+        alpha = np.clip(alpha,0.0,1.0)[...,None]
+        return np.clip(current_repaired.astype(np.float32)*(1.0-alpha) +
+                       refined.astype(np.float32)*alpha,0,255).astype(np.uint8)
 
     processed = 0
     cap.set(cv2.CAP_PROP_POS_FRAMES,0)
     ok, current = cap.read()
     ok_next, next_frame = cap.read()
     previous = None
+    donor_cap = cv2.VideoCapture(input_video)
+    if not donor_cap.isOpened():
+        cap.release()
+        writer.release()
+        raise RuntimeError("Could not open video for temporal texture recovery.")
     try:
         while ok:
             current_original = current.copy()
-            neighbors = []
-            if previous is not None:
-                neighbors.append(previous)
-            if ok_next:
-                neighbors.append(next_frame)
             crop, frame_mask, repaired_crop = clean_crop(current)
-            if neighbors:
-                repaired_crop = temporal_refine(current_original,repaired_crop,frame_mask,neighbors)
+            repaired_crop = temporal_refine(current_original,repaired_crop,frame_mask,processed,donor_cap)
             current[ct:cb,cl:cr] = repaired_crop
             writer.write(current)
             processed += 1
@@ -202,6 +210,7 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
                 ok_next = False
     finally:
         cap.release()
+        donor_cap.release()
         writer.release()
 
     if processed < 1 or not os.path.exists(temp) or os.path.getsize(temp) < 1000:
