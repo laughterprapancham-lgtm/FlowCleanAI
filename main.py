@@ -1257,6 +1257,134 @@ class SmartInpainting(App):
                         pass
                 muxer.release()
 
+    def _mux_original_audio(self, source_path, silent_video_path):
+        """
+        Remux the processed H.264 video with the original audio track.
+        Audio is stream-copied; it is not re-encoded. Returns False when the
+        source genuinely has no audio. Raises on a preservation failure.
+        """
+        from jnius import autoclass
+        MediaExtractor = autoclass("android.media.MediaExtractor")
+        MediaMuxer = autoclass("android.media.MediaMuxer")
+        BufferInfo = autoclass("android.media.MediaCodec$BufferInfo")
+        ByteBuffer = autoclass("java.nio.ByteBuffer")
+
+        video_extractor = MediaExtractor()
+        source_extractor = MediaExtractor()
+        muxer = None
+        temp_path = str(silent_video_path) + ".muxed.mp4"
+        video_track = -1
+        audio_track = -1
+        started = False
+        try:
+            video_extractor.setDataSource(str(silent_video_path))
+            source_extractor.setDataSource(str(source_path))
+
+            for i in range(int(video_extractor.getTrackCount())):
+                fmt = video_extractor.getTrackFormat(i)
+                mime = str(fmt.getString("mime"))
+                if mime.startswith("video/"):
+                    video_track = i
+                    break
+            if video_track < 0:
+                raise RuntimeError("Processed video track is missing.")
+
+            for i in range(int(source_extractor.getTrackCount())):
+                fmt = source_extractor.getTrackFormat(i)
+                mime = str(fmt.getString("mime"))
+                if mime.startswith("audio/"):
+                    audio_track = i
+                    break
+
+            if audio_track < 0:
+                return False
+
+            muxer = MediaMuxer(
+                temp_path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
+            )
+            video_extractor.selectTrack(video_track)
+            source_extractor.selectTrack(audio_track)
+            out_video_track = muxer.addTrack(
+                video_extractor.getTrackFormat(video_track)
+            )
+            out_audio_track = muxer.addTrack(
+                source_extractor.getTrackFormat(audio_track)
+            )
+            muxer.start()
+            started = True
+
+            info = BufferInfo()
+            video_buffer = ByteBuffer.allocate(4 * 1024 * 1024)
+            audio_buffer = ByteBuffer.allocate(4 * 1024 * 1024)
+            video_pts = int(video_extractor.getSampleTime())
+            audio_pts = int(source_extractor.getSampleTime())
+            video_done = video_pts < 0
+            audio_done = audio_pts < 0
+
+            while not (video_done and audio_done):
+                use_video = (not video_done) and (
+                    audio_done or video_pts <= audio_pts
+                )
+                extractor = video_extractor if use_video else source_extractor
+                buffer = video_buffer if use_video else audio_buffer
+                out_track = out_video_track if use_video else out_audio_track
+                buffer.clear()
+                size = int(extractor.readSampleData(buffer, 0))
+                if size < 0:
+                    if use_video:
+                        video_done = True
+                    else:
+                        audio_done = True
+                    continue
+                pts = int(extractor.getSampleTime())
+                flags = int(extractor.getSampleFlags())
+                info.set(0, size, pts, flags)
+                buffer.position(0)
+                buffer.limit(size)
+                muxer.writeSampleData(out_track, buffer, info)
+                extractor.advance()
+                if use_video:
+                    video_pts = int(video_extractor.getSampleTime())
+                    video_done = video_pts < 0
+                else:
+                    audio_pts = int(source_extractor.getSampleTime())
+                    audio_done = audio_pts < 0
+
+            muxer.stop()
+            started = False
+            muxer.release()
+            muxer = None
+            if not os.path.isfile(temp_path) or os.path.getsize(temp_path) <= 0:
+                raise RuntimeError("Audio/video remux produced an empty file.")
+            os.replace(temp_path, str(silent_video_path))
+            return True
+        except Exception as exc:
+            raise RuntimeError(
+                "Original audio could not be preserved. The silent intermediate "
+                "was not exported. Details: " + str(exc)
+            )
+        finally:
+            if muxer is not None:
+                if started:
+                    try:
+                        muxer.stop()
+                    except Exception:
+                        pass
+                try:
+                    muxer.release()
+                except Exception:
+                    pass
+            for extractor in (video_extractor, source_extractor):
+                try:
+                    extractor.release()
+                except Exception:
+                    pass
+            if os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except Exception:
+                    pass
+
     def _process_video_worker(self):
         cap = None
         out = None
@@ -1350,10 +1478,14 @@ class SmartInpainting(App):
                     frame_now, mask[:output_height, :output_width], 5, flag
                 )
 
+            audio_preserved = False
             if platform == "android":
                 self._encode_video_android(
                     next_clean_frame, dest, output_width, output_height, fps
                 )
+                # Preserve the source audio by stream-copy remuxing. If the
+                # source has no audio, the helper returns False explicitly.
+                audio_preserved = self._mux_original_audio(video_file, dest)
                 done = 1
             else:
                 fourcc = cv2.VideoWriter_fourcc(*"mp4v")
@@ -1399,9 +1531,14 @@ class SmartInpainting(App):
                         + str(export_error)
                     )
 
+            audio_message = (
+                "Original audio preserved."
+                if audio_preserved else
+                "Source has no audio track (video exported without audio)."
+            )
             self.set_status(
-                f"Video saved (no audio): {dest.name}\n"
-                f"{gallery_message}\nPrivate file: {dest}"
+                f"Video saved: {dest.name}\n"
+                f"{audio_message}\n{gallery_message}\nPrivate file: {dest}"
             )
         except Exception as e:
             self.set_status(f"Video error: {e}")
