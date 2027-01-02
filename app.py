@@ -45,15 +45,12 @@ small{color:var(--muted)}h2{margin:0 0 6px}.pill{display:inline-block;border:1px
 
 <section id="videoPanel" class="card hidden">
 <h2>Video watermark / object repair</h2>
-<p class="muted">Upload a video, pause on a clear frame, then draw a rectangle around the unwanted mark. The same selected area is repaired on every frame. Review the preview before exporting.</p>
-<p class="warn">Best for a fixed-position mark. Moving or animated marks need a changing mask and are not automatically tracked in this version.</p>
+<p class="muted">Upload your video. FlowCleanAI scans every frame for the supplied Gemini / Flow sparkle reference and repairs the detected mark automatically. No drawing or manual box selection.</p>
 <label>Choose video (MP4 recommended)</label><input id="videoFile" type="file" accept="video/mp4,video/*">
-<div class="preview"><div class="video-wrap"><video id="videoPreview" controls playsinline></video><canvas id="videoOverlay"></canvas></div></div>
-<div class="row"><button id="clearRect" type="button">Clear selection</button><span class="pill" id="selectionLabel">No area selected</span></div>
-<label>Repair radius: <output id="videoRadiusValue">5</output></label><input id="videoRadius" type="range" min="2" max="12" value="5">
-<div class="actions"><button id="repairVideo">Repair & export MP4</button></div>
-<div class="status" id="videoStatus">Upload a video, pause it, and drag over the watermark area.</div>
-<p class="muted">The server re-encodes video and attempts to retain the original audio track. Export is limited to 120 seconds and 120 MB on this free service. No automatic Flow-logo detection is claimed.</p>
+<div class="preview"><video id="videoPreview" controls playsinline></video></div>
+<div class="actions"><button id="repairVideo">AUTO SCAN & CLEAN VIDEO</button></div>
+<div class="status" id="videoStatus">Choose a video, then tap Auto Scan & Clean.</div>
+<p class="muted">Reference-based automatic detection · Original audio retained where supported · 120-second / 120-MB free-service limit. Only process media you own or are authorised to edit.</p>
 </section>
 <footer class="muted">Local preview controls · Server-side processing · Never overwrite your original file.</footer>
 </main>
@@ -80,20 +77,10 @@ $("clearImage").onclick=()=>{imageStrokes=[];rebuildImageMask()};
 $("repairImage").onclick=async()=>{if(!sourceImage)return;try{$("imageStatus").textContent="Repairing image…";let fd=new FormData();fd.append("image",$("imageFile").files[0]);fd.append("mask",await new Promise(ok=>mask.toBlob(ok,"image/png")));fd.append("method",$("method").value);fd.append("radius",$("radius").value);let res=await fetch("/inpaint",{method:"POST",body:fd});if(!res.ok)throw Error(await res.text());repairedUrl=URL.createObjectURL(await res.blob());drawImageStage();$("imageStatus").textContent="Repair preview ready. Download the PNG to save."}catch(e){$("imageStatus").textContent="Repair failed: "+e.message}};
 $("downloadImage").onclick=()=>{if(!repairedUrl){$("imageStatus").textContent="Run Repair image first.";return}let a=document.createElement("a");a.href=repairedUrl;a.download="flowclean_repaired.png";a.click()};
 
-// Video rectangle selection
-const video=$("videoPreview"), overlay=$("videoOverlay"), ox=overlay.getContext("2d");
-let videoUrl=null, selecting=false, start=null, rect=null;
-function fitOverlay(){const r=video.getBoundingClientRect();if(!r.width||!r.height)return;overlay.width=Math.round(r.width*devicePixelRatio);overlay.height=Math.round(r.height*devicePixelRatio);overlay.style.width=r.width+"px";overlay.style.height=r.height+"px";ox.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);paintRect()}
-function paintRect(){const r=video.getBoundingClientRect();ox.clearRect(0,0,r.width,r.height);if(rect){ox.fillStyle="rgba(255,80,80,.18)";ox.strokeStyle="#ff5757";ox.lineWidth=2;ox.fillRect(rect.x*r.width,rect.y*r.height,rect.w*r.width,rect.h*r.height);ox.strokeRect(rect.x*r.width,rect.y*r.height,rect.w*r.width,rect.h*r.height)}}
-$("videoFile").onchange=()=>{let f=$("videoFile").files[0];if(!f)return;if(videoUrl)URL.revokeObjectURL(videoUrl);videoUrl=URL.createObjectURL(f);video.src=videoUrl;rect=null;$("selectionLabel").textContent="No area selected";$("videoStatus").textContent="Pause the video on a clear frame, then drag over the mark.";setTimeout(fitOverlay,250)};
-video.addEventListener("loadedmetadata",fitOverlay);window.addEventListener("resize",fitOverlay);
-function vpt(e){const r=overlay.getBoundingClientRect();return {x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))}}
-overlay.onpointerdown=e=>{if(!video.src)return;selecting=true;start=vpt(e);rect={x:start.x,y:start.y,w:0,h:0};overlay.setPointerCapture(e.pointerId);paintRect()};
-overlay.onpointermove=e=>{if(!selecting)return;let p=vpt(e);rect={x:Math.min(start.x,p.x),y:Math.min(start.y,p.y),w:Math.abs(p.x-start.x),h:Math.abs(p.y-start.y)};paintRect()};
-overlay.onpointerup=()=>{if(!selecting)return;selecting=false;if(rect.w<.006||rect.h<.006){rect=null;$("selectionLabel").textContent="Selection too small"}else $("selectionLabel").textContent="Area selected";paintRect()};
-$("clearRect").onclick=()=>{rect=null;paintRect();$("selectionLabel").textContent="No area selected"};
-$("videoRadius").oninput=()=> $("videoRadiusValue").value=$("videoRadius").value;
-$("repairVideo").onclick=async()=>{const f=$("videoFile").files[0];if(!f||!rect){$("videoStatus").textContent="Choose a video and draw a repair rectangle first.";return}if(!video.paused){$("videoStatus").textContent="Pause the video before selecting the watermark.";return}try{$("repairVideo").disabled=true;$("videoStatus").textContent="Uploading and processing video. Keep this page open…";let fd=new FormData();fd.append("video",f);fd.append("x",rect.x);fd.append("y",rect.y);fd.append("w",rect.w);fd.append("h",rect.h);fd.append("radius",$("videoRadius").value);let res=await fetch("/clean-video",{method:"POST",body:fd});if(!res.ok)throw Error(await res.text());let blob=await res.blob();let url=URL.createObjectURL(blob);let a=document.createElement("a");a.href=url;a.download="flowclean_repaired.mp4";a.click();$("videoStatus").textContent="Export complete. MP4 downloaded. Check audio and frame quality before using it."; }catch(e){$("videoStatus").textContent="Video repair failed: "+e.message}finally{$("repairVideo").disabled=false}};
+// Automatic reference-based Flow sparkle scan
+const video=$("videoPreview");let videoUrl=null;
+$("videoFile").onchange=()=>{const f=$("videoFile").files[0];if(!f)return;if(videoUrl)URL.revokeObjectURL(videoUrl);videoUrl=URL.createObjectURL(f);video.src=videoUrl;$("videoStatus").textContent="Video loaded. Tap AUTO SCAN & CLEAN VIDEO."};
+$("repairVideo").onclick=async()=>{const f=$("videoFile").files[0];if(!f){$("videoStatus").textContent="Choose a video first.";return}try{$("repairVideo").disabled=true;$("videoStatus").textContent="Scanning and repairing frames… Keep this page open.";const fd=new FormData();fd.append("video",f);const res=await fetch("/auto-clean-video",{method:"POST",body:fd});if(!res.ok)throw Error(await res.text());const url=URL.createObjectURL(await res.blob());const a=document.createElement("a");a.href=url;a.download="flowclean_auto_repaired.mp4";a.click();$("videoStatus").textContent="Export complete. Check the MP4 and its audio before publishing."}catch(e){$("videoStatus").textContent="Automatic cleaning failed: "+e.message}finally{$("repairVideo").disabled=false}};
 </script></body></html>"""
 
 
@@ -219,6 +206,102 @@ def clean_video():
     except Exception as exc:
         app.logger.exception("Video repair failed")
         return f"Video repair failed: {exc}", 500
+
+
+@app.post("/auto-clean-video")
+def auto_clean_video():
+    """Scan the supplied Flow sparkle location and repair it without a user mask."""
+    video_file = request.files.get("video")
+    if not video_file or not video_file.filename:
+        return "Choose a video file.", 400
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "source.mp4")
+            silent = os.path.join(tmp, "silent.mp4")
+            out = os.path.join(tmp, "flowclean_auto_repaired.mp4")
+            video_file.save(src)
+            if os.path.getsize(src) > 120 * 1024 * 1024:
+                return "Video exceeds the 120 MB upload limit.", 413
+            cap = cv2.VideoCapture(src)
+            if not cap.isOpened():
+                return "Could not open this video. Try a standard H.264 MP4.", 400
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            if not fps or fps <= 0 or width < 2 or height < 2 or count < 1:
+                cap.release()
+                return "Unsupported or incomplete video metadata.", 400
+            if count / fps > 120:
+                cap.release()
+                return "Video exceeds the 120-second limit.", 413
+
+            # User-supplied reference places the pale four-point Flow sparkle
+            # near x=0.83, y=0.91. Search a generous lower-right zone per frame.
+            x0, x1 = int(width * .70), int(width * .98)
+            y0, y1 = int(height * .82), int(height * .99)
+            writer = cv2.VideoWriter(silent, cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+            if not writer.isOpened():
+                cap.release()
+                return "Could not initialise video encoder.", 500
+            found = 0
+            processed = 0
+            previous = None
+            try:
+                while True:
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
+                    roi = frame[y0:y1, x0:x1]
+                    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+                    bright = cv2.inRange(hsv, np.array([0, 0, 175], np.uint8), np.array([180, 115, 255], np.uint8))
+                    bright = cv2.morphologyEx(bright, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+                    contours, _ = cv2.findContours(bright, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    candidates = []
+                    for contour in contours:
+                        bx, by, bw, bh = cv2.boundingRect(contour)
+                        area = cv2.contourArea(contour)
+                        if 10 <= area <= max(1800, width * height * .00008) and .45 <= bw / max(1, bh) <= 1.8:
+                            cx, cy = bx + bw / 2, by + bh / 2
+                            score = abs(cx - roi.shape[1] * .62) / roi.shape[1] + abs(cy - roi.shape[0] * .55) / roi.shape[0]
+                            candidates.append((score, bx, by, bw, bh))
+                    if candidates:
+                        _, bx, by, bw, bh = min(candidates, key=lambda q: q[0])
+                        pad = max(5, int(min(width, height) * .007))
+                        previous = (max(0, x0 + bx - pad), max(0, y0 + by - pad),
+                                    min(width, x0 + bx + bw + pad), min(height, y0 + by + bh + pad))
+                        found += 1
+                    if previous:
+                        l, t, r, b = previous
+                        mask = np.zeros((height, width), np.uint8)
+                        mask[t:b, l:r] = 255
+                        frame = cv2.inpaint(frame, mask, 5, cv2.INPAINT_TELEA)
+                    writer.write(frame)
+                    processed += 1
+            finally:
+                cap.release()
+                writer.release()
+            if processed == 0 or found < max(3, int(count * .01)):
+                return "Flow sparkle was not detected confidently. No cleaned file was created.", 422
+
+            ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+            cmd = [ffmpeg, "-y", "-i", silent, "-i", src, "-map", "0:v:0", "-map", "1:a:0?",
+                   "-c:v", "libx264", "-preset", "ultrafast", "-crf", "19", "-pix_fmt", "yuv420p",
+                   "-c:a", "copy", "-shortest", "-movflags", "+faststart", out]
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+            if result.returncode or not os.path.exists(out) or os.path.getsize(out) == 0:
+                return "MP4 export failed: " + (result.stderr or "unknown FFmpeg error")[-1200:], 500
+            with open(out, "rb") as f:
+                data = BytesIO(f.read())
+            data.seek(0)
+            return send_file(data, mimetype="video/mp4", as_attachment=True,
+                             download_name="flowclean_auto_repaired.mp4")
+    except subprocess.TimeoutExpired:
+        return "Processing timed out. Try a shorter video.", 504
+    except Exception as exc:
+        app.logger.exception("Automatic video cleaning failed")
+        return f"Automatic video cleaning failed: {exc}", 500
+
 
 
 if __name__ == "__main__":
