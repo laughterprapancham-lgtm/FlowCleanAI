@@ -1166,7 +1166,9 @@ class SmartInpainting(App):
         CodecCapabilities = autoclass("android.media.MediaCodecInfo$CodecCapabilities")
         mime = "video/avc"
         fmt = MediaFormat.createVideoFormat(mime, int(width), int(height))
-        # Resolve the nested Java class using its JVM '
+        fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                       CodecCapabilities.COLOR_FormatYUV420Planar)
+        fmt.setInteger(MediaFormat.KEY_BIT_RATE,
                        max(800000, int(width * height * fps * 0.10)))
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, int(max(1, round(fps))))
         fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
