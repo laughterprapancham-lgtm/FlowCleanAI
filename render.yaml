@@ -1,7 +1,8 @@
 services:
   - type: web
-    name: flowclean-image-cropper
-    runtime: python
-    buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT
+    name: flowclean-ai-web
+    runtime: docker
     plan: free
+    branch: rebuild/flow-watermark-cleaner-v2
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
