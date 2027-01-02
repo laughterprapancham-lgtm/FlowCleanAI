@@ -1,10 +1,10 @@
 [app]
-title = FlowCleanAI Smart Inpainting
+title = FlowClean AI Watermark Studio
 package.name = flowcleanai
 package.domain = com.flowcleanai
 source.dir = .
 source.include_exts = py,png,jpg,jpeg,kv
-version = 1.3.1
+version = 1.3.2
 requirements = python3,kivy==2.3.0,pillow,plyer,numpy,opencv
 orientation = portrait
 fullscreen = 0
