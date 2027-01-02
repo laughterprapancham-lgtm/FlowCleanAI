@@ -266,11 +266,24 @@ def auto_clean_video():
                             score = abs(cx - roi.shape[1] * .62) / roi.shape[1] + abs(cy - roi.shape[0] * .55) / roi.shape[0]
                             candidates.append((score, bx, by, bw, bh))
                     if candidates:
-                        _, bx, by, bw, bh = min(candidates, key=lambda q: q[0])
-                        pad = max(5, int(min(width, height) * .007))
-                        previous = (max(0, x0 + bx - pad), max(0, y0 + by - pad),
-                                    min(width, x0 + bx + bw + pad), min(height, y0 + by + bh + pad))
-                        found += 1
+                        # The supplied reference shows the Flow sparkle anchored near
+                        # the lower-right corner. Reject unrelated bright scene details.
+                        target_x = width * .835
+                        target_y = height * .905
+                        eligible = []
+                        for score, bx, by, bw, bh in candidates:
+                            cx = x0 + bx + bw / 2
+                            cy = y0 + by + bh / 2
+                            dx = abs(cx - target_x) / width
+                            dy = abs(cy - target_y) / height
+                            if dx <= .045 and dy <= .045:
+                                eligible.append((dx + dy, bx, by, bw, bh))
+                        if eligible:
+                            _, bx, by, bw, bh = min(eligible, key=lambda q: q[0])
+                            pad = max(8, int(min(width, height) * .010))
+                            previous = (max(0, x0 + bx - pad), max(0, y0 + by - pad),
+                                        min(width, x0 + bx + bw + pad), min(height, y0 + by + bh + pad))
+                            found += 1
                     if previous:
                         l, t, r, b = previous
                         mask = np.zeros((height, width), np.uint8)
@@ -282,7 +295,7 @@ def auto_clean_video():
                 cap.release()
                 writer.release()
             if processed == 0 or found < max(3, int(count * .01)):
-                return "Flow sparkle was not detected confidently. No cleaned file was created.", 422
+                return "Flow sparkle was not detected confidently in its expected corner. No cleaned file was created.", 422
 
             ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
             cmd = [ffmpeg, "-y", "-i", silent, "-i", src, "-map", "0:v:0", "-map", "1:a:0?",
