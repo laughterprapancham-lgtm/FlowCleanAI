@@ -4,6 +4,7 @@ import os
 import threading
 import numpy as np
 import cv2
+from fast_video import detect_persistent_mark, inpaint_masked_roi
 from PIL import Image, ImageOps
 from kivy.app import App
 from kivy.lang import Builder
@@ -997,89 +998,8 @@ class SmartInpainting(App):
         threading.Thread(target=self._process_video_worker, daemon=True).start()
 
     def _detect_corner_mask(self, cap, width, height, total_frames):
-        """
-        Flow/Gemini visible sparkle detector.
-        Searches the lower-right overlay zone used by the visible Gemini/Flow
-        mark. Temporal consensus suppresses moving scene detail; the returned
-        mask remains small so inpainting does not erase a large corner patch.
-        """
-        sample_count = min(32, max(12, total_frames if total_frames > 0 else 24))
-        if total_frames > 0:
-            indices = np.linspace(0, max(0, total_frames - 1), sample_count, dtype=int)
-        else:
-            indices = np.arange(sample_count, dtype=int)
-
-        scale = min(1.0, 960.0 / float(max(width, height)))
-        sw = max(1, int(width * scale))
-        sh = max(1, int(height * scale))
-        x0 = int(sw * 0.72)
-        y0 = int(sh * 0.70)
-        samples = []
-        for idx in indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                continue
-            if frame.shape[1] != width or frame.shape[0] != height:
-                frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
-            if scale < 1.0:
-                frame = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA)
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            samples.append(gray[y0:sh, x0:sw])
-
-        if len(samples) < 6:
-            return np.zeros((height, width), np.uint8)
-
-        stack = np.stack(samples, axis=0).astype(np.float32)
-        mean_val = np.mean(stack, axis=0)
-        std_val = np.std(stack, axis=0)
-        median_val = np.median(stack, axis=0).astype(np.uint8)
-
-        # A fixed white sparkle stays bright at the same pixels across frames.
-        # The slightly relaxed variance threshold tolerates video compression.
-        stable_bright = (mean_val >= 172.0) & (std_val <= 28.0)
-        blur = cv2.GaussianBlur(median_val, (0, 0), 1.35)
-        local_edges = cv2.absdiff(median_val, blur)
-        edge_pixels = cv2.inRange(local_edges, 2, 78) > 0
-        candidate = (stable_bright & edge_pixels).astype(np.uint8) * 255
-
-        # Keep only compact glyph/icon-sized components in the watermark zone.
-        candidate = cv2.morphologyEx(
-            candidate, cv2.MORPH_CLOSE,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=1
-        )
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(candidate, 8)
-        roi_h, roi_w = candidate.shape[:2]
-        roi_area = float(roi_w * roi_h)
-        min_area = max(4, int(roi_area * 0.000025))
-        max_area = max(min_area + 1, int(roi_area * 0.018))
-        roi_mask = np.zeros((roi_h, roi_w), np.uint8)
-
-        for label in range(1, count):
-            x, y, rw, rh, area = [int(v) for v in stats[label]]
-            aspect = rw / max(1.0, float(rh))
-            if min_area <= area <= max_area and 2 <= rw <= roi_w * 0.30 and 2 <= rh <= roi_h * 0.30 and 0.20 <= aspect <= 5.0:
-                roi_mask[labels == label] = 255
-
-        if not np.any(roi_mask):
-            return np.zeros((height, width), np.uint8)
-
-        small_mask = np.zeros((sh, sw), np.uint8)
-        small_mask[y0:sh, x0:sw] = roi_mask
-        small_mask = cv2.dilate(
-            small_mask,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
-            iterations=2
-        )
-        full_mask = cv2.resize(
-            small_mask, (width, height), interpolation=cv2.INTER_NEAREST
-        )
-        full_mask = cv2.dilate(
-            full_mask,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
-            iterations=1
-        )
-        return full_mask
+        """Fast temporal detector; samples at most 12 frames at reduced resolution."""
+        return detect_persistent_mark(cap, width, height, total_frames)
 
     def _export_video_to_gallery(self, source_path, display_name):
         """Best-effort MediaStore export on Android 10+ using Java NIO channels."""
@@ -1474,8 +1394,8 @@ class SmartInpainting(App):
                 if frame_now.shape[1] != width or frame_now.shape[0] != height:
                     frame_now = cv2.resize(frame_now, (width, height), interpolation=cv2.INTER_AREA)
                 frame_now = frame_now[:output_height, :output_width]
-                return True, cv2.inpaint(
-                    frame_now, mask[:output_height, :output_width], 5, flag
+                return True, inpaint_masked_roi(
+                    frame_now, mask[:output_height, :output_width], 4.0
                 )
 
             audio_preserved = False
