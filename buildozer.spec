@@ -1,10 +1,10 @@
 [app]
-title = FlowClean AI Watermark Studio
+title = FlowClean Gemini Flow Watermark Cleaner
 package.name = flowcleanai
 package.domain = com.flowcleanai
 source.dir = .
 source.include_exts = py,png,jpg,jpeg,kv
-version = 1.3.2
+version = 1.4.0
 requirements = python3,kivy==2.3.0,pillow,plyer,numpy,opencv
 orientation = portrait
 fullscreen = 0
