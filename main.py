@@ -36,7 +36,7 @@ BoxLayout:
             orientation: "vertical"
             spacing: dp(1)
             Label:
-                text: "FLOWCLEAN"
+                text: "FLOWCLEAN FLOW"
                 color: (0.36, 0.78, 1, 1)
                 bold: True
                 font_size: "22sp"
@@ -44,7 +44,7 @@ BoxLayout:
                 valign: "middle"
                 text_size: self.size
             Label:
-                text: "WATERMARK CLEANER"
+                text: "GEMINI / FLOW VIDEO CLEANER"
                 color: (.57, .63, .72, 1)
                 font_size: "10sp"
                 halign: "left"
@@ -145,7 +145,7 @@ BoxLayout:
             color: (1, 1, 1, 1)
             bold: True
         Button:
-            text: "CLEAN VIDEO"
+            text: "CLEAN FLOW VIDEO"
             on_release: app.start_auto_video()
             background_normal: ""
             background_color: (.12, .58, .40, 1)
@@ -998,16 +998,22 @@ class SmartInpainting(App):
 
     def _detect_corner_mask(self, cap, width, height, total_frames):
         """
-        Detect persistent, bright, compact overlay candidates across sampled
-        frames. Full-frame scan; classical CV only, so not guaranteed to identify
-        every watermark or distinguish all static scene details.
+        Flow/Gemini visible sparkle detector.
+        Searches the lower-right overlay zone used by the visible Gemini/Flow
+        mark. Temporal consensus suppresses moving scene detail; the returned
+        mask remains small so inpainting does not erase a large corner patch.
         """
-        sample_count = min(32, max(8, total_frames if total_frames > 0 else 16))
+        sample_count = min(32, max(12, total_frames if total_frames > 0 else 24))
         if total_frames > 0:
             indices = np.linspace(0, max(0, total_frames - 1), sample_count, dtype=int)
         else:
             indices = np.arange(sample_count, dtype=int)
 
+        scale = min(1.0, 960.0 / float(max(width, height)))
+        sw = max(1, int(width * scale))
+        sh = max(1, int(height * scale))
+        x0 = int(sw * 0.72)
+        y0 = int(sh * 0.70)
         samples = []
         for idx in indices:
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
@@ -1016,53 +1022,62 @@ class SmartInpainting(App):
                 continue
             if frame.shape[1] != width or frame.shape[0] != height:
                 frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
-            # Reduce detector memory on high-resolution video.
-            scale = min(1.0, 960.0 / max(width, height))
             if scale < 1.0:
-                frame = cv2.resize(frame, (max(1, int(width*scale)), max(1, int(height*scale))), interpolation=cv2.INTER_AREA)
-            samples.append(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+                frame = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            samples.append(gray[y0:sh, x0:sw])
 
-        if len(samples) < 3:
+        if len(samples) < 6:
             return np.zeros((height, width), np.uint8)
 
         stack = np.stack(samples, axis=0).astype(np.float32)
         mean_val = np.mean(stack, axis=0)
         std_val = np.std(stack, axis=0)
         median_val = np.median(stack, axis=0).astype(np.uint8)
-        # Stable bright pixels are a useful overlay cue, but restrict candidates
-        # to small glyph-like components with local edge structure.
-        stable = (mean_val >= 168) & (std_val <= 18)
-        blur = cv2.GaussianBlur(median_val, (0, 0), 2.0)
-        detail = cv2.absdiff(median_val, blur)
-        detail_mask = cv2.inRange(detail, 2, 65) > 0
-        stable &= detail_mask
 
-        raw = stable.astype(np.uint8) * 255
-        raw = cv2.morphologyEx(
-            raw, cv2.MORPH_CLOSE,
-            cv2.getStructuringElement(cv2.MORPH_RECT, (7, 3)), iterations=2
+        # A fixed white sparkle stays bright at the same pixels across frames.
+        # The slightly relaxed variance threshold tolerates video compression.
+        stable_bright = (mean_val >= 172.0) & (std_val <= 28.0)
+        blur = cv2.GaussianBlur(median_val, (0, 0), 1.35)
+        local_edges = cv2.absdiff(median_val, blur)
+        edge_pixels = cv2.inRange(local_edges, 2, 78) > 0
+        candidate = (stable_bright & edge_pixels).astype(np.uint8) * 255
+
+        # Keep only compact glyph/icon-sized components in the watermark zone.
+        candidate = cv2.morphologyEx(
+            candidate, cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=1
         )
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(raw, 8)
-        small_h, small_w = raw.shape[:2]
-        small_mask = np.zeros((small_h, small_w), np.uint8)
-        frame_area = float(small_w * small_h)
-        min_area = max(8, int(frame_area * 0.000012))
-        max_area = int(frame_area * 0.03)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(candidate, 8)
+        roi_h, roi_w = candidate.shape[:2]
+        roi_area = float(roi_w * roi_h)
+        min_area = max(4, int(roi_area * 0.000025))
+        max_area = max(min_area + 1, int(roi_area * 0.018))
+        roi_mask = np.zeros((roi_h, roi_w), np.uint8)
+
         for label in range(1, count):
             x, y, rw, rh, area = [int(v) for v in stats[label]]
             aspect = rw / max(1.0, float(rh))
-            if min_area <= area <= max_area and rw >= 2 and rh >= 2 and 0.07 <= aspect <= 18.0:
-                small_mask[labels == label] = 255
+            if min_area <= area <= max_area and 2 <= rw <= roi_w * 0.30 and 2 <= rh <= roi_h * 0.30 and 0.20 <= aspect <= 5.0:
+                roi_mask[labels == label] = 255
 
-        if not np.any(small_mask):
+        if not np.any(roi_mask):
             return np.zeros((height, width), np.uint8)
 
-        if small_mask.shape[1] != width or small_mask.shape[0] != height:
-            full_mask = cv2.resize(small_mask, (width, height), interpolation=cv2.INTER_NEAREST)
-        else:
-            full_mask = small_mask
+        small_mask = np.zeros((sh, sw), np.uint8)
+        small_mask[y0:sh, x0:sw] = roi_mask
+        small_mask = cv2.dilate(
+            small_mask,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+            iterations=2
+        )
+        full_mask = cv2.resize(
+            small_mask, (width, height), interpolation=cv2.INTER_NEAREST
+        )
         full_mask = cv2.dilate(
-            full_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=2
+            full_mask,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+            iterations=1
         )
         return full_mask
 
