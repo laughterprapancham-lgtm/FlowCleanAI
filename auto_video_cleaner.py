@@ -107,27 +107,72 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
         cap.release()
         raise RuntimeError("Could not initialise video encoder.")
 
+    def clean_crop(frame):
+        crop = frame[ct:cb,cl:cr].copy()
+        mask = build_frame_mask(frame)
+        if cv2.countNonZero(mask) == 0:
+            mask = np.zeros((cb-ct,cr-cl),np.uint8)
+            lx = max(0,int(b[0])-cl-3); rx = min(cr-cl,int(b[2])-cl+3)
+            ty = max(0,int(b[1])-ct-3); by = min(cb-ct,int(b[3])-ct+3)
+            mask[ty:by,lx:rx] = 255
+        repaired = cv2.inpaint(crop,mask,3,cv2.INPAINT_TELEA)
+        return crop, mask, repaired
+
+    def temporal_refine(current_repaired, current_mask, neighbor_frames):
+        # Align tiny neighboring crops to the current frame using dense optical flow.
+        # The neighbors are independently inpainted first, so their watermark never
+        # gets copied back into the current frame.
+        candidates = [current_repaired]
+        cur_gray = cv2.cvtColor(current_repaired,cv2.COLOR_BGR2GRAY)
+        for neighbor in neighbor_frames:
+            _, neighbor_mask, neighbor_repaired = clean_crop(neighbor)
+            nei_gray = cv2.cvtColor(neighbor_repaired,cv2.COLOR_BGR2GRAY)
+            flow = cv2.calcOpticalFlowFarneback(
+                cur_gray,nei_gray,None,0.5,2,15,2,5,1.1,0
+            )
+            h,w = cur_gray.shape
+            gx,gy = np.meshgrid(np.arange(w,dtype=np.float32),np.arange(h,dtype=np.float32))
+            map_x = gx + flow[:,:,0]
+            map_y = gy + flow[:,:,1]
+            aligned = cv2.remap(neighbor_repaired,map_x,map_y,cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_REPLICATE)
+            candidates.append(aligned)
+        if len(candidates) < 2 or cv2.countNonZero(current_mask) == 0:
+            return current_repaired
+        temporal = np.median(np.stack(candidates,axis=0),axis=0).astype(np.uint8)
+        # Blend only inside the logo mask; untouched crop pixels remain bit-identical.
+        refined = current_repaired.copy()
+        m = current_mask > 0
+        refined[m] = cv2.addWeighted(current_repaired,0.35,temporal,0.65,0)[m]
+        return refined
+
     processed = 0
+    cap.set(cv2.CAP_PROP_POS_FRAMES,0)
+    ok, current = cap.read()
+    ok_next, next_frame = cap.read()
+    previous = None
     try:
-        cap.set(cv2.CAP_PROP_POS_FRAMES,0)
-        while True:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            crop = frame[ct:cb,cl:cr]
-            frame_mask = build_frame_mask(frame)
-            if cv2.countNonZero(frame_mask) == 0:
-                # Conservative fallback if a frame's logo edge is too faint to segment.
-                frame_mask = np.zeros((cb-ct,cr-cl),np.uint8)
-                lx = max(0,int(b[0])-cl-3); rx = min(cr-cl,int(b[2])-cl+3)
-                ty = max(0,int(b[1])-ct-3); by = min(cb-ct,int(b[3])-ct+3)
-                frame_mask[ty:by,lx:rx] = 255
-            repaired_crop = cv2.inpaint(crop,frame_mask,3,cv2.INPAINT_TELEA)
-            frame[ct:cb,cl:cr] = repaired_crop
-            writer.write(frame)
+        while ok:
+            neighbors = []
+            if previous is not None:
+                neighbors.append(previous)
+            if ok_next:
+                neighbors.append(next_frame)
+            crop, frame_mask, repaired_crop = clean_crop(current)
+            if neighbors:
+                repaired_crop = temporal_refine(repaired_crop,frame_mask,neighbors)
+            current[ct:cb,cl:cr] = repaired_crop
+            writer.write(current)
             processed += 1
             if progress_callback and (processed % max(1,count//40) == 0 or processed == count):
-                progress_callback(8+int(78*processed/max(1,count)),f"Fast repair: {processed}/{count} frames")
+                progress_callback(8+int(78*processed/max(1,count)),f"Temporal repair: {processed}/{count} frames")
+            previous = current
+            current = next_frame
+            ok = ok_next
+            if ok:
+                ok_next, next_frame = cap.read()
+            else:
+                ok_next = False
     finally:
         cap.release()
         writer.release()
