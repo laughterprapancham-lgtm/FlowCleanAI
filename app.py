@@ -1,53 +1,221 @@
+import os
+import tempfile
+import subprocess
 from io import BytesIO
-import cv2, numpy as np
+
+import cv2
+import numpy as np
+import imageio_ffmpeg
 from flask import Flask, request, send_file, render_template_string
 from PIL import Image, ImageOps
-app=Flask(__name__); app.config["MAX_CONTENT_LENGTH"]=30*1024*1024
-PAGE=r"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>FlowCleanAI Smart Inpainting</title><style>*{box-sizing:border-box}body{font-family:Arial;background:#10121c;color:white;padding:16px}.card{max-width:760px;margin:auto;background:#202438;padding:20px;border-radius:16px}button,select{background:#765cff;color:white;border:0;padding:12px;border-radius:9px;margin:4px}input{accent-color:#927dff}.stage{width:100%;margin:14px auto;touch-action:none}canvas{width:100%;height:auto;display:block;cursor:crosshair}.muted{color:#bbb}</style></head><body><div class="card"><h2>SMART INPAINTING</h2><p>Paint over an object or blemish. Only painted pixels are repaired.</p><input id="file" type="file" accept="image/*"><p>Brush size <output id="bv">24</output> px <input id="brush" type="range" min="4" max="120" value="24"></p><p>Method <select id="method"><option value="telea">Telea</option><option value="ns">Navier–Stokes</option></select> Radius <input id="radius" type="range" min="1" max="15" value="5"><output id="rv">5</output></p><div class="stage"><canvas id="c"></canvas></div><button id="undo">UNDO</button><button id="clear">CLEAR MASK</button><button id="repair">SMART REPAIR</button><button id="save">DOWNLOAD PNG</button><p id="status" class="muted">Choose an image and paint the repair area.</p></div><script>
-const c=document.getElementById('c'),x=c.getContext('2d'),m=document.createElement('canvas'),mc=m.getContext('2d');let src=null,result=null,strokes=[],stroke=[],down=false;const b=document.getElementById('brush'),r=document.getElementById('radius'),status=document.getElementById('status');b.oninput=()=>bv.value=b.value;r.oninput=()=>rv.value=r.value;
-function draw(){if(!src)return;x.clearRect(0,0,c.width,c.height);x.drawImage(result||src,0,0);x.save();x.globalAlpha=.42;x.drawImage(m,0,0);x.restore()}
-function pt(e){let z=c.getBoundingClientRect();return [(e.clientX-z.left)*c.width/z.width,(e.clientY-z.top)*c.height/z.height]}
-function dab(p,q){mc.strokeStyle='white';mc.fillStyle='white';mc.lineWidth=b.value;mc.lineCap='round';mc.beginPath();mc.moveTo(...p);mc.lineTo(...q);mc.stroke();mc.beginPath();mc.arc(...q,b.value/2,0,Math.PI*2);mc.fill()}
-c.onpointerdown=e=>{if(!src)return;down=true;stroke=[pt(e)];c.setPointerCapture(e.pointerId);dab(stroke[0],stroke[0]);draw()};c.onpointermove=e=>{if(!down)return;let p=pt(e);dab(stroke[stroke.length-1],p);stroke.push(p);draw()};c.onpointerup=()=>{if(down){down=false;strokes.push({points:stroke,size:+b.value});stroke=[];result=null}};
-file.onchange=()=>{let im=new Image();im.onload=()=>{src=im;result=null;c.width=m.width=im.naturalWidth;c.height=m.height=im.naturalHeight;mc.clearRect(0,0,m.width,m.height);strokes=[];draw();status.textContent='Paint the object or blemish to repair.'};im.src=URL.createObjectURL(file.files[0])};
-function rebuild(){mc.clearRect(0,0,m.width,m.height);for(let s of strokes){mc.lineWidth=s.size;mc.lineCap='round';mc.strokeStyle='white';mc.fillStyle='white';mc.beginPath();s.points.forEach((p,i)=>i?mc.lineTo(...p):mc.moveTo(...p));mc.stroke();if(s.points.length){mc.beginPath();mc.arc(...s.points[0],s.size/2,0,7);mc.fill()}}result=null;draw()}
-undo.onclick=()=>{strokes.pop();rebuild()};clear.onclick=()=>{strokes=[];rebuild()};
-repair.onclick=async()=>{if(!src)return;status.textContent='Repairing…';let fd=new FormData();fd.append('image',await(await fetch(src.src)).blob(),'source.png');fd.append('mask',await(await fetch(m.toDataURL())).blob(),'mask.png');fd.append('method',method.value);fd.append('radius',r.value);let res=await fetch('/inpaint',{method:'POST',body:fd});if(!res.ok){status.textContent=await res.text();return}result=new Image();result.onload=()=>{draw();status.textContent='Repair preview ready. Download PNG to save.'};result.src=URL.createObjectURL(await res.blob())};
-save.onclick=()=>{if(!result){status.textContent='Run Smart Repair first.';return}let a=document.createElement('a');a.href=result.src;a.download='flowclean_repaired.png';a.click()};
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 120 * 1024 * 1024
+
+PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>FlowCleanAI — Image & Video Repair</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1020;--card:#171f35;--line:#34405e;--purple:#8065ff;--muted:#aab5ce}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#f7f8ff;font:16px/1.45 system-ui,Arial;padding:18px}
+main{max-width:900px;margin:auto}.brand{font-size:27px;font-weight:850;letter-spacing:-.7px;margin:8px 0}.sub{color:var(--muted);margin:0 0 18px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px;margin:14px 0}
+.tabs{display:flex;gap:8px;flex-wrap:wrap}.tab,button{border:0;border-radius:11px;background:var(--purple);color:white;padding:13px 16px;font-weight:700;font-size:15px}
+.tab{background:#27314d}.tab.active{background:var(--purple)}button:disabled{opacity:.45}
+label{display:block;margin:14px 0 7px;font-weight:650}input,select{max-width:100%;accent-color:var(--purple)}input[type=file]{width:100%;padding:10px;background:#10182a;border:1px solid var(--line);border-radius:10px}
+input[type=range]{width:100%}.preview{position:relative;margin:14px auto;max-width:100%;background:#080b13;border-radius:12px;overflow:hidden}
+canvas{display:block;width:100%;height:auto;touch-action:none}.video-wrap{position:relative;width:100%}video{display:block;width:100%;max-height:62vh;background:#000}
+#overlay{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.row>*{flex:1}.muted{color:var(--muted);font-size:14px}.status{padding:12px;border-radius:10px;background:#10182a;margin-top:14px;white-space:pre-wrap}
+.hidden{display:none!important}.warn{color:#ffd58b}.success{color:#8ff0bd}.actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:14px}.actions button{flex:1;min-width:135px}
+small{color:var(--muted)}h2{margin:0 0 6px}.pill{display:inline-block;border:1px solid var(--line);padding:3px 8px;border-radius:99px;color:#cbd4e8;font-size:12px}
+</style></head><body><main>
+<div class="brand">✦ FlowCleanAI</div><p class="sub">Repair images and videos you own or are authorised to edit.</p>
+<div class="card"><div class="tabs"><button class="tab active" id="imageTab">IMAGE REPAIR</button><button class="tab" id="videoTab">VIDEO REPAIR</button></div></div>
+
+<section id="imagePanel" class="card">
+<h2>Smart image inpainting</h2><p class="muted">Choose an image, paint over the unwanted mark, preview the repair and download PNG.</p>
+<label>Choose image</label><input id="imageFile" type="file" accept="image/*">
+<div class="row"><div><label>Brush size: <output id="brushValue">24</output> px</label><input id="brush" type="range" min="4" max="120" value="24"></div><div><label>Repair radius: <output id="radiusValue">5</output></label><input id="radius" type="range" min="1" max="15" value="5"></div></div>
+<label>Inpainting method</label><select id="method"><option value="telea">Telea (recommended)</option><option value="ns">Navier–Stokes</option></select>
+<div class="preview"><canvas id="imageCanvas"></canvas></div>
+<div class="actions"><button id="undoImage">Undo</button><button id="clearImage">Clear mask</button><button id="repairImage">Repair image</button><button id="downloadImage">Download PNG</button></div>
+<div class="status" id="imageStatus">Choose an image to begin.</div>
+</section>
+
+<section id="videoPanel" class="card hidden">
+<h2>Video watermark / object repair</h2>
+<p class="muted">Upload a video, pause on a clear frame, then draw a rectangle around the unwanted mark. The same selected area is repaired on every frame. Review the preview before exporting.</p>
+<p class="warn">Best for a fixed-position mark. Moving or animated marks need a changing mask and are not automatically tracked in this version.</p>
+<label>Choose video (MP4 recommended)</label><input id="videoFile" type="file" accept="video/mp4,video/*">
+<div class="preview"><div class="video-wrap"><video id="videoPreview" controls playsinline></video><canvas id="videoOverlay"></canvas></div></div>
+<div class="row"><button id="clearRect" type="button">Clear selection</button><span class="pill" id="selectionLabel">No area selected</span></div>
+<label>Repair radius: <output id="videoRadiusValue">5</output></label><input id="videoRadius" type="range" min="2" max="12" value="5">
+<div class="actions"><button id="repairVideo">Repair & export MP4</button></div>
+<div class="status" id="videoStatus">Upload a video, pause it, and drag over the watermark area.</div>
+<p class="muted">The server re-encodes video and attempts to retain the original audio track. Export is limited to 120 seconds and 120 MB on this free service. No automatic Flow-logo detection is claimed.</p>
+</section>
+<footer class="muted">Local preview controls · Server-side processing · Never overwrite your original file.</footer>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+$("imageTab").onclick=()=>{ $("imagePanel").classList.remove("hidden");$("videoPanel").classList.add("hidden");$("imageTab").classList.add("active");$("videoTab").classList.remove("active")};
+$("videoTab").onclick=()=>{ $("videoPanel").classList.remove("hidden");$("imagePanel").classList.add("hidden");$("videoTab").classList.add("active");$("imageTab").classList.remove("active")};
+
+// Image editor
+const ic=$("imageCanvas"),ix=ic.getContext("2d"),mask=document.createElement("canvas"),mx=mask.getContext("2d");
+let sourceImage=null, repairedUrl=null, imageStrokes=[], drawing=false, lastPoint=null;
+$("brush").oninput=()=> $("brushValue").value=$("brush").value;
+$("radius").oninput=()=> $("radiusValue").value=$("radius").value;
+function drawImageStage(){if(!sourceImage)return;ix.clearRect(0,0,ic.width,ic.height);if(repairedUrl){let im=new Image();im.onload=()=>ix.drawImage(im,0,0);im.src=repairedUrl}else ix.drawImage(sourceImage,0,0);ix.save();ix.globalAlpha=.42;ix.drawImage(mask,0,0);ix.restore()}
+function imagePoint(e){const r=ic.getBoundingClientRect();return [(e.clientX-r.left)*ic.width/r.width,(e.clientY-r.top)*ic.height/r.height]}
+function dab(a,b){mx.strokeStyle="white";mx.fillStyle="white";mx.lineWidth=+$("brush").value;mx.lineCap="round";mx.beginPath();mx.moveTo(...a);mx.lineTo(...b);mx.stroke();mx.beginPath();mx.arc(...b,+$("brush").value/2,0,Math.PI*2);mx.fill()}
+ic.onpointerdown=e=>{if(!sourceImage)return;drawing=true;lastPoint=imagePoint(e);ic.setPointerCapture(e.pointerId);dab(lastPoint,lastPoint)};
+ic.onpointermove=e=>{if(!drawing)return;let p=imagePoint(e);dab(lastPoint,p);lastPoint=p;drawImageStage()};
+ic.onpointerup=ic.onpointercancel=()=>{if(drawing){drawing=false;imageStrokes.push(true);repairedUrl=null;drawImageStage()}};
+$("imageFile").onchange=()=>{let f=$("imageFile").files[0];if(!f)return;let im=new Image();im.onload=()=>{sourceImage=im;repairedUrl=null;ic.width=mask.width=im.naturalWidth;ic.height=mask.height=im.naturalHeight;mx.clearRect(0,0,mask.width,mask.height);imageStrokes=[];drawImageStage();$("imageStatus").textContent="Paint over the unwanted mark."};im.src=URL.createObjectURL(f)};
+$("undoImage").onclick=()=>{$("imageStatus").textContent="Undo clears the last drawing only after reloading the image in this first build.";};
+$("clearImage").onclick=()=>{if(!sourceImage)return;mx.clearRect(0,0,mask.width,mask.height);imageStrokes=[];repairedUrl=null;drawImageStage()};
+$("repairImage").onclick=async()=>{if(!sourceImage)return;try{$("imageStatus").textContent="Repairing image…";let fd=new FormData();fd.append("image",$("imageFile").files[0]);fd.append("mask",await new Promise(ok=>mask.toBlob(ok,"image/png")));fd.append("method",$("method").value);fd.append("radius",$("radius").value);let res=await fetch("/inpaint",{method:"POST",body:fd});if(!res.ok)throw Error(await res.text());repairedUrl=URL.createObjectURL(await res.blob());drawImageStage();$("imageStatus").textContent="Repair preview ready. Download the PNG to save."}catch(e){$("imageStatus").textContent="Repair failed: "+e.message}};
+$("downloadImage").onclick=()=>{if(!repairedUrl){$("imageStatus").textContent="Run Repair image first.";return}let a=document.createElement("a");a.href=repairedUrl;a.download="flowclean_repaired.png";a.click()};
+
+// Video rectangle selection
+const video=$("videoPreview"), overlay=$("videoOverlay"), ox=overlay.getContext("2d");
+let videoUrl=null, selecting=false, start=null, rect=null;
+function fitOverlay(){const r=video.getBoundingClientRect();if(!r.width||!r.height)return;overlay.width=Math.round(r.width*devicePixelRatio);overlay.height=Math.round(r.height*devicePixelRatio);overlay.style.width=r.width+"px";overlay.style.height=r.height+"px";ox.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);paintRect()}
+function paintRect(){const r=video.getBoundingClientRect();ox.clearRect(0,0,r.width,r.height);if(rect){ox.fillStyle="rgba(255,80,80,.18)";ox.strokeStyle="#ff5757";ox.lineWidth=2;ox.fillRect(rect.x*r.width,rect.y*r.height,rect.w*r.width,rect.h*r.height);ox.strokeRect(rect.x*r.width,rect.y*r.height,rect.w*r.width,rect.h*r.height)}}
+$("videoFile").onchange=()=>{let f=$("videoFile").files[0];if(!f)return;if(videoUrl)URL.revokeObjectURL(videoUrl);videoUrl=URL.createObjectURL(f);video.src=videoUrl;rect=null;$("selectionLabel").textContent="No area selected";$("videoStatus").textContent="Pause the video on a clear frame, then drag over the mark.";setTimeout(fitOverlay,250)};
+video.addEventListener("loadedmetadata",fitOverlay);window.addEventListener("resize",fitOverlay);
+function vpt(e){const r=overlay.getBoundingClientRect();return {x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))}}
+overlay.onpointerdown=e=>{if(!video.src)return;selecting=true;start=vpt(e);rect={x:start.x,y:start.y,w:0,h:0};overlay.setPointerCapture(e.pointerId);paintRect()};
+overlay.onpointermove=e=>{if(!selecting)return;let p=vpt(e);rect={x:Math.min(start.x,p.x),y:Math.min(start.y,p.y),w:Math.abs(p.x-start.x),h:Math.abs(p.y-start.y)};paintRect()};
+overlay.onpointerup=()=>{if(!selecting)return;selecting=false;if(rect.w<.006||rect.h<.006){rect=null;$("selectionLabel").textContent="Selection too small"}else $("selectionLabel").textContent="Area selected";paintRect()};
+$("clearRect").onclick=()=>{rect=null;paintRect();$("selectionLabel").textContent="No area selected"};
+$("videoRadius").oninput=()=> $("videoRadiusValue").value=$("videoRadius").value;
+$("repairVideo").onclick=async()=>{const f=$("videoFile").files[0];if(!f||!rect){$("videoStatus").textContent="Choose a video and draw a repair rectangle first.";return}if(!video.paused){$("videoStatus").textContent="Pause the video before selecting the watermark.";return}try{$("repairVideo").disabled=true;$("videoStatus").textContent="Uploading and processing video. Keep this page open…";let fd=new FormData();fd.append("video",f);fd.append("x",rect.x);fd.append("y",rect.y);fd.append("w",rect.w);fd.append("h",rect.h);fd.append("radius",$("videoRadius").value);let res=await fetch("/clean-video",{method:"POST",body:fd});if(!res.ok)throw Error(await res.text());let blob=await res.blob();let url=URL.createObjectURL(blob);let a=document.createElement("a");a.href=url;a.download="flowclean_repaired.mp4";a.click();$("videoStatus").textContent="Export complete. MP4 downloaded. Check audio and frame quality before using it."; }catch(e){$("videoStatus").textContent="Video repair failed: "+e.message}finally{$("repairVideo").disabled=false}};
 </script></body></html>"""
+
+
 @app.get("/")
-def home(): return render_template_string(PAGE)
+def home():
+    return render_template_string(PAGE)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "FlowCleanAI"}
+
+
 @app.post("/inpaint")
 def inpaint():
- f=request.files.get("image"); mf=request.files.get("mask")
- if not f or not mf:return "Image and painted mask are required.",400
- try:
-  im=ImageOps.exif_transpose(Image.open(f)).convert("RGB"); mi=Image.open(mf).convert("L")
-  if mi.size!=im.size:mi=mi.resize(im.size,Image.Resampling.NEAREST)
-  src=cv2.cvtColor(np.array(im),cv2.COLOR_RGB2BGR); mask=np.where(np.array(mi)>10,255,0).astype(np.uint8)
-  if not np.any(mask):return "Paint an area before repairing.",400
-  method=cv2.INPAINT_NS if request.form.get("method")=="ns" else cv2.INPAINT_TELEA
-  radius=max(1,min(15,int(request.form.get("radius",5))))
-  out=cv2.cvtColor(cv2.inpaint(src,mask,radius,method),cv2.COLOR_BGR2RGB)
-  buf=BytesIO();Image.fromarray(out).save(buf,"PNG");buf.seek(0)
-  return send_file(buf,mimetype="image/png")
- except Exception as e:return f"Could not repair image: {e}",400
-@app.get("/health")
-def health():return {"status":"ok"}
-import tempfile
-import os
-from flask import request, send_file
-from auto_video_cleaner import clean_video_auto
+    image_file = request.files.get("image")
+    mask_file = request.files.get("mask")
+    if not image_file or not mask_file:
+        return "Image and painted mask are required.", 400
+    try:
+        image = ImageOps.exif_transpose(Image.open(image_file)).convert("RGB")
+        mask_image = Image.open(mask_file).convert("L")
+        if mask_image.size != image.size:
+            mask_image = mask_image.resize(image.size, Image.Resampling.NEAREST)
+        source = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+        mask = np.where(np.array(mask_image) > 10, 255, 0).astype(np.uint8)
+        if not np.any(mask):
+            return "Paint an area before repairing.", 400
+        method = cv2.INPAINT_NS if request.form.get("method") == "ns" else cv2.INPAINT_TELEA
+        radius = max(1, min(15, int(request.form.get("radius", 5))))
+        output = cv2.cvtColor(cv2.inpaint(source, mask, radius, method), cv2.COLOR_BGR2RGB)
+        buffer = BytesIO()
+        Image.fromarray(output).save(buffer, "PNG")
+        buffer.seek(0)
+        return send_file(buffer, mimetype="image/png", download_name="flowclean_repaired.png")
+    except Exception as exc:
+        return f"Could not repair image: {exc}", 400
 
-@app.route("/auto-clean-video", methods=["POST"])
-def auto_clean_video_route():
+
+@app.post("/clean-video")
+def clean_video():
     video_file = request.files.get("video")
-    if not video_file:
-        return {"error": "No video uploaded"}, 400
+    if not video_file or not video_file.filename:
+        return "Choose a video file.", 400
+    try:
+        x = float(request.form.get("x", "nan"))
+        y = float(request.form.get("y", "nan"))
+        w = float(request.form.get("w", "nan"))
+        h = float(request.form.get("h", "nan"))
+        radius = max(2, min(12, int(request.form.get("radius", 5))))
+        if not all(np.isfinite(v) and 0 <= v <= 1 for v in (x, y, w, h)) or w <= 0 or h <= 0 or x + w > 1.001 or y + h > 1.001:
+            return "Invalid repair rectangle. Select the watermark area again.", 400
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        in_path = os.path.join(tmpdir, "input.mp4")
-        out_path = os.path.join(tmpdir, "output_clean.mp4")
-        video_file.save(in_path)
-        clean_video_auto(in_path, out_path)
-        return send_file(out_path, as_attachment=True, download_name="cleaned_video.mp4")
+        with tempfile.TemporaryDirectory() as tmp:
+            input_path = os.path.join(tmp, "source_upload")
+            silent_path = os.path.join(tmp, "repaired_silent.mp4")
+            output_path = os.path.join(tmp, "flowclean_repaired.mp4")
+            video_file.save(input_path)
+            if os.path.getsize(input_path) > 120 * 1024 * 1024:
+                return "Video exceeds the 120 MB upload limit.", 413
+
+            cap = cv2.VideoCapture(input_path)
+            if not cap.isOpened():
+                return "Could not open this video. Try a standard MP4 (H.264).", 400
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            duration = frame_count / fps if fps and fps > 0 else 0
+            if width < 2 or height < 2 or not fps or fps <= 0 or frame_count <= 0:
+                cap.release()
+                return "Video metadata is unsupported or incomplete.", 400
+            if duration > 120:
+                cap.release()
+                return "Video is longer than the 120-second free-service limit.", 413
+
+            left = max(0, min(width - 1, int(round(x * width))))
+            top = max(0, min(height - 1, int(round(y * height))))
+            right = max(left + 1, min(width, int(round((x + w) * width))))
+            bottom = max(top + 1, min(height, int(round((y + h) * height))))
+            mask = np.zeros((height, width), dtype=np.uint8)
+            mask[top:bottom, left:right] = 255
+            writer = cv2.VideoWriter(silent_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+            if not writer.isOpened():
+                cap.release()
+                return "Could not initialise the video encoder on this server.", 500
+
+            processed = 0
+            try:
+                while True:
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
+                    repaired = cv2.inpaint(frame, mask, radius, cv2.INPAINT_TELEA)
+                    writer.write(repaired)
+                    processed += 1
+            finally:
+                cap.release()
+                writer.release()
+
+            if processed == 0 or not os.path.exists(silent_path) or os.path.getsize(silent_path) == 0:
+                return "No video frames could be processed.", 500
+
+            ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+            command = [
+                ffmpeg, "-y", "-i", silent_path, "-i", input_path,
+                "-map", "0:v:0", "-map", "1:a:0?",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "19",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
+                "-shortest", "-movflags", "+faststart", output_path
+            ]
+            result = subprocess.run(command, capture_output=True, text=True, timeout=240)
+            if result.returncode != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
+                detail = (result.stderr or "Unknown FFmpeg error")[-1600:]
+                return "Video export failed: " + detail, 500
+
+            return send_file(output_path, mimetype="video/mp4", as_attachment=True, download_name="flowclean_repaired.mp4")
+    except subprocess.TimeoutExpired:
+        return "Video processing timed out. Try a shorter or smaller video.", 504
+    except Exception as exc:
+        app.logger.exception("Video repair failed")
+        return f"Video repair failed: {exc}", 500
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))
