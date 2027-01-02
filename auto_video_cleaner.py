@@ -70,15 +70,19 @@ def clean_video_auto(input_video, output_video, progress_callback=None):
         raise ValueError("Could not confidently match the Flow/Gemini sparkle in the expected corner. No output was created.")
 
     b = np.median(np.array(boxes,dtype=np.float32),axis=0)
-    pad = max(5, round(min(width,height)*0.006))
-    l = max(0,int(b[0])-pad)
-    t = max(0,int(b[1])-pad)
-    r = min(width,int(b[2])+pad)
-    bot = min(height,int(b[3])+pad)
+    # The Flow logo has two visible parts: a small upper droplet and a
+    # larger four-point sparkle below it. The detector often locks onto the
+    # lower diamond, so extend the repair mask upward to cover the full mark.
+    pad_x = max(12, round(min(width,height)*0.018))
+    pad_top = max(28, round(min(width,height)*0.035))
+    pad_bottom = max(12, round(min(width,height)*0.016))
+    l = max(0,int(b[0])-pad_x)
+    t = max(0,int(b[1])-pad_top)
+    r = min(width,int(b[2])+pad_x)
+    bot = min(height,int(b[3])+pad_bottom)
 
-    # Inpaint only a small crop around the watermark, not the entire frame.
-    # This is the main speed-up: the original full-frame inpaint was needlessly expensive.
-    context = max(12, pad*2)
+    # Inpaint only a small crop around the complete watermark, not the full frame.
+    context = max(18, pad_x*2)
     cl, ct = max(0,l-context), max(0,t-context)
     cr, cb = min(width,r+context), min(height,bot+context)
     crop_mask = np.zeros((cb-ct,cr-cl),np.uint8)
