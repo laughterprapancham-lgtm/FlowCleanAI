@@ -1178,11 +1178,12 @@ class SmartInpainting(App):
         MediaFormat = autoclass("android.media.MediaFormat")
         MediaMuxer = autoclass("android.media.MediaMuxer")
         BufferInfo = autoclass("android.media.MediaCodec$BufferInfo")
-        CodecCapabilities = autoclass("android.media.MediaCodecInfo$CodecCapabilities")
+        # Android color format constant; avoid PyJNIus nested-class lookup.
+        COLOR_FormatYUV420Planar = 19
         mime = "video/avc"
         fmt = MediaFormat.createVideoFormat(mime, int(width), int(height))
         fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,
-                       CodecCapabilities.COLOR_FormatYUV420Planar)
+                       COLOR_FormatYUV420Planar)
         fmt.setInteger(MediaFormat.KEY_BIT_RATE,
                        max(800000, int(width * height * fps * 0.10)))
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, int(max(1, round(fps))))
