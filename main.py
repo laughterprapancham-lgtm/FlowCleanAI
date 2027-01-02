@@ -135,22 +135,41 @@ BoxLayout:
     GridLayout:
         cols: 2
         size_hint_y: None
-        height: dp(104)
+        height: dp(156)
         spacing: dp(10)
         Button:
-            text: "REMOVE FROM IMAGE"
-            on_release: app.auto_clean_image()
+            text: "AUTO DETECT IMAGE"
+            on_release: app.scan_image()
             background_normal: ""
-            background_color: (.12, .53, .78, 1)
+            background_color: (.12, .40, .65, 1)
             color: (1, 1, 1, 1)
             bold: True
         Button:
-            text: "REMOVE FROM VIDEO"
+            text: "CLEAN VIDEO"
             on_release: app.start_auto_video()
             background_normal: ""
             background_color: (.12, .58, .40, 1)
             color: (1, 1, 1, 1)
             bold: True
+        Button:
+            text: "REPAIR IMAGE"
+            on_release: app.repair()
+            background_normal: ""
+            background_color: (.12, .53, .78, 1)
+            color: (1, 1, 1, 1)
+            bold: True
+        Button:
+            text: "UNDO BRUSH"
+            on_release: app.undo()
+            background_normal: ""
+            background_color: (.13, .16, .21, 1)
+            color: (.83, .88, .94, 1)
+        Button:
+            text: "CLEAR MASK"
+            on_release: app.clear()
+            background_normal: ""
+            background_color: (.13, .16, .21, 1)
+            color: (.83, .88, .94, 1)
         Button:
             text: "VOICE COMMAND"
             on_release: app.listen_remove_command()
@@ -205,19 +224,56 @@ BoxLayout:
 
 
 class PaintArea(Widget):
-    """Read-only media preview. No accidental brush painting or manual masking."""
+    """Image canvas with touch-to-mask painting in source-image coordinates."""
+    def _image_point(self, touch):
+        app = self.app
+        if app is None or app.image is None or self.width <= 0 or self.height <= 0:
+            return None
+        iw, ih = app.image.size
+        scale = min(self.width / float(iw), self.height / float(ih))
+        dw, dh = iw * scale, ih * scale
+        left = self.x + (self.width - dw) / 2.0
+        bottom = self.y + (self.height - dh) / 2.0
+        if not (left <= touch.x <= left + dw and bottom <= touch.y <= bottom + dh):
+            return None
+        x = int((touch.x - left) / scale)
+        y = int(ih - (touch.y - bottom) / scale)
+        return (max(0, min(iw - 1, x)), max(0, min(ih - 1, y)))
+
     def on_touch_down(self, touch):
+        if not self.collide_point(*touch.pos):
+            return False
+        point = self._image_point(touch)
+        if point is not None and self.app is not None:
+            self.app.start(point)
+            return True
         return super().on_touch_down(touch)
 
     def on_touch_move(self, touch):
+        if self.app is not None and self.app.current:
+            point = self._image_point(touch)
+            if point is not None:
+                self.app.move(point)
+                return True
         return super().on_touch_move(touch)
 
     def on_touch_up(self, touch):
+        if self.app is not None and self.app.current:
+            self.app.finish()
+            return True
         return super().on_touch_up(touch)
 
     def mark(self, pts, size):
-        # Detection overlays are rendered by the preview layer.
-        return
+        if not pts:
+            return
+        with self.canvas.after:
+            Color(1.0, 0.18, 0.12, 0.72)
+            if len(pts) == 1:
+                Ellipse(pos=(pts[0][0] - size / 2, pts[0][1] - size / 2),
+                        size=(size, size))
+            else:
+                Line(points=[v for point in pts for v in point],
+                     width=max(2, size), cap="round", joint="round")
 
 
 
@@ -364,6 +420,7 @@ class SmartInpainting(App):
         cv2.line(self.mask, a, b, 255, size, cv2.LINE_AA)
         self.root.ids.paint.mark([a, b], size)
         self.fixed = None
+        self.image_scanned = True
 
     def finish(self):
         if self.current:
@@ -372,7 +429,7 @@ class SmartInpainting(App):
 
     def redraw_mask(self):
         self.mask[:] = 0
-        self.root.ids.paint.canvas.clear()
+        self.root.ids.paint.canvas.after.clear()
         for pts, size in self.strokes:
             if len(pts) == 1:
                 cv2.circle(self.mask, pts[0], max(1, size // 2), 255, -1)
@@ -392,12 +449,14 @@ class SmartInpainting(App):
             self.strokes = []
             self.redraw_mask()
             self.show(self.image)
+            self.image_scanned = False
             self.status = "Mask cleared."
 
     def show(self, im):
         buf = BytesIO()
         im.save(buf, format="PNG")
         buf.seek(0)
+        self.root.ids.paint.canvas.after.clear()
         self.root.ids.paint.canvas.before.clear()
         area = self.root.ids.paint
         image_w, image_h = im.size
@@ -1096,11 +1155,246 @@ class SmartInpainting(App):
         MediaFormat = autoclass("android.media.MediaFormat")
         MediaMuxer = autoclass("android.media.MediaMuxer")
         BufferInfo = autoclass("android.media.MediaCodec$BufferInfo")
-        CodecInfo = autoclass("android.media.MediaCodecInfo")
+        CodecCapabilities = autoclass("android.media.MediaCodecInfo$CodecCapabilities")
         mime = "video/avc"
         fmt = MediaFormat.createVideoFormat(mime, int(width), int(height))
+        # PyJNIus must resolve this nested Java class with '
+        fmt.setInteger(MediaFormat.KEY_BIT_RATE,
+                       max(800000, int(width * height * fps * 0.10)))
+        fmt.setInteger(MediaFormat.KEY_FRAME_RATE, int(max(1, round(fps))))
+        fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+        codec = None
+        muxer = None
+        muxer_started = False
+        frame_count = 0
+        try:
+            codec = MediaCodec.createEncoderByType(mime)
+            codec.configure(fmt, None, None, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.start()
+            muxer = MediaMuxer(str(destination), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            info = BufferInfo()
+            input_done = False
+            output_done = False
+            while not output_done:
+                if not input_done:
+                    input_index = codec.dequeueInputBuffer(10000)
+                    if input_index >= 0:
+                        input_buffer = codec.getInputBuffer(input_index)
+                        input_buffer.clear()
+                        ok, frame = next_frame()
+                        if ok and frame is not None:
+                            yuv = cv2.cvtColor(frame, cv2.COLOR_BGR2YUV_I420)
+                            raw = yuv.tobytes()
+                            if len(raw) > input_buffer.capacity():
+                                raise RuntimeError("Encoded frame exceeds Android codec input buffer capacity.")
+                            signed = [v if v < 128 else v - 256 for v in raw]
+                            # PyJNIus automatically converts a Python integer sequence to Java byte[].
+                            # Values are signed to preserve the raw YUV byte bit patterns.
+                            input_buffer.put(signed)
+                            pts = int(frame_count * 1000000.0 / max(1.0, float(fps)))
+                            codec.queueInputBuffer(input_index, 0, len(raw), pts, 0)
+                            frame_count += 1
+                        else:
+                            pts = int(frame_count * 1000000.0 / max(1.0, float(fps)))
+                            codec.queueInputBuffer(input_index, 0, 0, pts,
+                                                   MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            input_done = True
+
+                output_index = codec.dequeueOutputBuffer(info, 10000)
+                if output_index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED:
+                    track = muxer.addTrack(codec.getOutputFormat())
+                    muxer.start()
+                    muxer_started = True
+                elif output_index >= 0:
+                    output_buffer = codec.getOutputBuffer(output_index)
+                    if info.size > 0 and muxer_started:
+                        output_buffer.position(info.offset)
+                        output_buffer.limit(info.offset + info.size)
+                        muxer.writeSampleData(track, output_buffer, info)
+                    flags = info.flags
+                    codec.releaseOutputBuffer(output_index, False)
+                    if flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM:
+                        output_done = True
+            if frame_count == 0 or not muxer_started:
+                raise RuntimeError("Android H.264 encoder did not produce video output")
+        finally:
+            if codec is not None:
+                try:
+                    codec.stop()
+                except Exception:
+                    pass
+                codec.release()
+            if muxer is not None:
+                if muxer_started:
+                    try:
+                        muxer.stop()
+                    except Exception:
+                        pass
+                muxer.release()
+
+    def _process_video_worker(self):
+        cap = None
+        out = None
+        try:
+            video_file = str(Path(self.video_path).resolve())
+            if not os.path.isfile(video_file):
+                raise FileNotFoundError(video_file)
+
+            video_size = os.path.getsize(video_file)
+            if video_size <= 0:
+                raise RuntimeError("Copied video is empty (0 bytes). Select it again.")
+            size_mb = video_size / (1024.0 * 1024.0)
+            self.set_status(f"Checking video ({size_mb:.1f} MB)...")
+
+            cap = cv2.VideoCapture(video_file)
+            if not cap.isOpened():
+                raise RuntimeError(
+                    f"OpenCV cannot decode copied video ({size_mb:.1f} MB). "
+                    "The file was copied but its codec/container may be unsupported."
+                )
+
+            # Some Android OpenCV/codec combinations report 0x0 metadata even
+            # though frames can be decoded. Trust the first decoded frame instead.
+            reported_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            reported_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            fps = float(cap.get(cv2.CAP_PROP_FPS))
+            if not np.isfinite(fps) or fps < 1.0 or fps > 120.0:
+                fps = 24.0
+            total = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+
+            ok, first_frame = cap.read()
+            if not ok or first_frame is None or first_frame.ndim < 2:
+                raise RuntimeError(
+                    "OpenCV opened the file but could not decode its first frame. "
+                    f"Reported dimensions: {reported_width}x{reported_height}. "
+                    "Try a standard MP4/H.264 video."
+                )
+
+            height, width = first_frame.shape[:2]
+            if width < 2 or height < 2:
+                raise RuntimeError(
+                    f"Decoded frame is too small: {width}x{height}."
+                )
+
+            # MP4 encoders commonly require even frame dimensions.
+            output_width = width - (width % 2)
+            output_height = height - (height % 2)
+            if output_width < 2 or output_height < 2:
+                raise RuntimeError(f"Unsupported frame dimensions: {width}x{height}.")
+
+            mask = self._detect_corner_mask(cap, width, height, total)
+            if not np.any(mask):
+                self.set_status("No reliable persistent watermark candidate found in sampled frames.")
+                return
+
+            # Show the user what the automatic detector is about to remove.
+            n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+            preview_boxes = []
+            for label in range(1, n_labels):
+                bx, by, bw, bh, area = [int(v) for v in stats[label]]
+                if area >= max(12, int(width * height * 0.00001)):
+                    preview_boxes.append((bx, by, bw, bh))
+            preview = Image.fromarray(cv2.cvtColor(first_frame, cv2.COLOR_BGR2RGB))
+            Clock.schedule_once(
+                lambda dt, im=preview, boxes=preview_boxes: self._show_video_preview(im, boxes), 0
+            )
+
+            folder = Path(self.user_data_dir) / "exports"
+            folder.mkdir(parents=True, exist_ok=True)
+            source_name = self.video_name or Path(video_file).name
+            dest = folder / (Path(source_name).stem + "_cleaned.mp4")
+
+            flag = cv2.INPAINT_NS if self.method == "ns" else cv2.INPAINT_TELEA
+
+            # OpenCV Android builds commonly ship without an MP4 writer.
+            # Use Android MediaCodec on-device instead of relying on mp4v.
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 1)
+            pending = [first_frame]
+            def next_clean_frame():
+                if pending:
+                    frame_now = pending.pop()
+                    ok_now = True
+                else:
+                    ok_now, frame_now = cap.read()
+                if not ok_now or frame_now is None:
+                    return False, None
+                if frame_now.shape[1] != width or frame_now.shape[0] != height:
+                    frame_now = cv2.resize(frame_now, (width, height), interpolation=cv2.INTER_AREA)
+                frame_now = frame_now[:output_height, :output_width]
+                return True, cv2.inpaint(
+                    frame_now, mask[:output_height, :output_width], 5, flag
+                )
+
+            if platform == "android":
+                self._encode_video_android(
+                    next_clean_frame, dest, output_width, output_height, fps
+                )
+                done = 1
+            else:
+                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                out = cv2.VideoWriter(
+                    str(dest), fourcc, fps, (output_width, output_height)
+                )
+                if not out.isOpened():
+                    raise RuntimeError("OpenCV could not create the output MP4 on this device.")
+                done = 0
+                while True:
+                    ok_frame, clean_frame = next_clean_frame()
+                    if not ok_frame:
+                        break
+                    out.write(clean_frame)
+                    done += 1
+                out.release()
+                out = None
+
+            # Finalize the MP4 before any Gallery read/copy operation.
+            if out is not None:
+                out.release()
+                out = None
+            cap.release()
+            cap = None
+
+            if not dest.exists() or dest.stat().st_size <= 0:
+                raise RuntimeError("Processed output MP4 is empty.")
+
+            gallery_message = "Saved in app-private exports."
+            if platform == "android":
+                try:
+                    gallery_uri = self._export_video_to_gallery(dest, dest.name)
+                    if gallery_uri:
+                        gallery_message = "Also exported to Gallery: Movies/FlowCleanAI."
+                    else:
+                        gallery_message = (
+                            "Gallery export unavailable on this Android version; "
+                            "saved in app-private exports."
+                        )
+                except Exception as export_error:
+                    gallery_message = (
+                        "Gallery export failed; private copy is safe: "
+                        + str(export_error)
+                    )
+
+            self.set_status(
+                f"Video saved (no audio): {dest.name}\n"
+                f"{gallery_message}\nPrivate file: {dest}"
+            )
+        except Exception as e:
+            self.set_status(f"Video error: {e}")
+        finally:
+            if cap is not None:
+                cap.release()
+            if out is not None:
+                out.release()
+            self.processing = False
+
+
+if __name__ == "__main__":
+    SmartInpainting().run()
+. Accessing it as
+        # MediaCodecInfo.CodecCapabilities raises the exact AttributeError seen
+        # on the user's Android phone.
         fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,
-                       CodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar)
+                       CodecCapabilities.COLOR_FormatYUV420Planar)
         fmt.setInteger(MediaFormat.KEY_BIT_RATE,
                        max(800000, int(width * height * fps * 0.10)))
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, int(max(1, round(fps))))
