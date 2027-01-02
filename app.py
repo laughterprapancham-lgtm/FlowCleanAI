@@ -64,18 +64,19 @@ $("videoTab").onclick=()=>{ $("videoPanel").classList.remove("hidden");$("imageP
 
 // Image editor
 const ic=$("imageCanvas"),ix=ic.getContext("2d"),mask=document.createElement("canvas"),mx=mask.getContext("2d");
-let sourceImage=null, repairedUrl=null, imageStrokes=[], drawing=false, lastPoint=null;
+let sourceImage=null, repairedUrl=null, imageStrokes=[], drawing=false, lastPoint=null, currentStroke=null;
 $("brush").oninput=()=> $("brushValue").value=$("brush").value;
 $("radius").oninput=()=> $("radiusValue").value=$("radius").value;
 function drawImageStage(){if(!sourceImage)return;ix.clearRect(0,0,ic.width,ic.height);if(repairedUrl){let im=new Image();im.onload=()=>ix.drawImage(im,0,0);im.src=repairedUrl}else ix.drawImage(sourceImage,0,0);ix.save();ix.globalAlpha=.42;ix.drawImage(mask,0,0);ix.restore()}
 function imagePoint(e){const r=ic.getBoundingClientRect();return [(e.clientX-r.left)*ic.width/r.width,(e.clientY-r.top)*ic.height/r.height]}
 function dab(a,b){mx.strokeStyle="white";mx.fillStyle="white";mx.lineWidth=+$("brush").value;mx.lineCap="round";mx.beginPath();mx.moveTo(...a);mx.lineTo(...b);mx.stroke();mx.beginPath();mx.arc(...b,+$("brush").value/2,0,Math.PI*2);mx.fill()}
-ic.onpointerdown=e=>{if(!sourceImage)return;drawing=true;lastPoint=imagePoint(e);ic.setPointerCapture(e.pointerId);dab(lastPoint,lastPoint)};
-ic.onpointermove=e=>{if(!drawing)return;let p=imagePoint(e);dab(lastPoint,p);lastPoint=p;drawImageStage()};
-ic.onpointerup=ic.onpointercancel=()=>{if(drawing){drawing=false;imageStrokes.push(true);repairedUrl=null;drawImageStage()}};
+ic.onpointerdown=e=>{if(!sourceImage)return;drawing=true;lastPoint=imagePoint(e);currentStroke={points:[lastPoint],size:+$("brush").value};ic.setPointerCapture(e.pointerId);dab(lastPoint,lastPoint)};
+ic.onpointermove=e=>{if(!drawing)return;let p=imagePoint(e);dab(lastPoint,p);lastPoint=p;currentStroke.points.push(p);drawImageStage()};
+ic.onpointerup=ic.onpointercancel=()=>{if(drawing){drawing=false;if(currentStroke)imageStrokes.push(currentStroke);currentStroke=null;repairedUrl=null;drawImageStage()}};
 $("imageFile").onchange=()=>{let f=$("imageFile").files[0];if(!f)return;let im=new Image();im.onload=()=>{sourceImage=im;repairedUrl=null;ic.width=mask.width=im.naturalWidth;ic.height=mask.height=im.naturalHeight;mx.clearRect(0,0,mask.width,mask.height);imageStrokes=[];drawImageStage();$("imageStatus").textContent="Paint over the unwanted mark."};im.src=URL.createObjectURL(f)};
-$("undoImage").onclick=()=>{$("imageStatus").textContent="Undo clears the last drawing only after reloading the image in this first build.";};
-$("clearImage").onclick=()=>{if(!sourceImage)return;mx.clearRect(0,0,mask.width,mask.height);imageStrokes=[];repairedUrl=null;drawImageStage()};
+function rebuildImageMask(){if(!sourceImage)return;mx.clearRect(0,0,mask.width,mask.height);for(const stroke of imageStrokes){mx.strokeStyle="white";mx.fillStyle="white";mx.lineWidth=stroke.size;mx.lineCap="round";mx.lineJoin="round";mx.beginPath();stroke.points.forEach((p,i)=>i?mx.lineTo(p[0],p[1]):mx.moveTo(p[0],p[1]));mx.stroke();if(stroke.points.length){mx.beginPath();mx.arc(stroke.points[0][0],stroke.points[0][1],stroke.size/2,0,Math.PI*2);mx.fill()}}repairedUrl=null;drawImageStage()}
+$("undoImage").onclick=()=>{imageStrokes.pop();rebuildImageMask()};
+$("clearImage").onclick=()=>{imageStrokes=[];rebuildImageMask()};
 $("repairImage").onclick=async()=>{if(!sourceImage)return;try{$("imageStatus").textContent="Repairing image…";let fd=new FormData();fd.append("image",$("imageFile").files[0]);fd.append("mask",await new Promise(ok=>mask.toBlob(ok,"image/png")));fd.append("method",$("method").value);fd.append("radius",$("radius").value);let res=await fetch("/inpaint",{method:"POST",body:fd});if(!res.ok)throw Error(await res.text());repairedUrl=URL.createObjectURL(await res.blob());drawImageStage();$("imageStatus").textContent="Repair preview ready. Download the PNG to save."}catch(e){$("imageStatus").textContent="Repair failed: "+e.message}};
 $("downloadImage").onclick=()=>{if(!repairedUrl){$("imageStatus").textContent="Run Repair image first.";return}let a=document.createElement("a");a.href=repairedUrl;a.download="flowclean_repaired.png";a.click()};
 
@@ -209,7 +210,10 @@ def clean_video():
                 detail = (result.stderr or "Unknown FFmpeg error")[-1600:]
                 return "Video export failed: " + detail, 500
 
-            return send_file(output_path, mimetype="video/mp4", as_attachment=True, download_name="flowclean_repaired.mp4")
+            with open(output_path, "rb") as exported:
+                payload = BytesIO(exported.read())
+            payload.seek(0)
+            return send_file(payload, mimetype="video/mp4", as_attachment=True, download_name="flowclean_repaired.mp4")
     except subprocess.TimeoutExpired:
         return "Video processing timed out. Try a shorter or smaller video.", 504
     except Exception as exc:
